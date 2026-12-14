@@ -689,7 +689,7 @@ void CameraNode::setupChannels() {
         if (i == CHN_AUDIO) {
             continue;
         }
-        video_ch_param_t param;
+        video_ch_param_t param = {};
         switch (channels_[i].format) {
             case MA_PIXEL_FORMAT_JPEG:
                 param.format = VIDEO_FORMAT_JPEG;
@@ -712,10 +712,15 @@ void CameraNode::setupChannels() {
         param.width  = channels_[i].width;
         param.height = channels_[i].height;
         param.fps    = channels_[i].fps;
+        // 5MP pools are ~7.7MB/frame; the default block count for encoded
+        // channels (VENC_CHN_VB_BLK_NUM) exhausts the ION carveout
+        if (max_res_active_ && param.width > 1920) {
+            param.blkcnt = 2;
+        }
         if (!channels_[i].enabled) {
             continue;
         }
-        MA_LOGI(TAG, "setup channel %d format %d width %d height %d fps %d", i, param.format, param.width, param.height, param.fps);
+        MA_LOGI(TAG, "setup channel %d format %d width %d height %d fps %d blkcnt %d", i, param.format, param.width, param.height, param.fps, param.blkcnt);
         if (setupVideo(static_cast<video_ch_index_t>(i), &param) != 0) {
             MA_LOGE(TAG, "setup channel %d failed, skipped", i);
             continue;
