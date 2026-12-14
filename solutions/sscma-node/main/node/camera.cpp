@@ -492,7 +492,7 @@ ma_err_t CameraNode::onCreate(const json& config) {
     // sensor max capability (queried after initVideo so the probe has run)
     max_res_active_ = false;
     if (getVideoSnsMaxRes((uint32_t*)&max_w_, (uint32_t*)&max_h_, (uint8_t*)&max_fps_) == 0) {
-        max_res_active_ = (max_w_ > 1920 || max_h_ > 1080);
+        max_res_active_ = (option_ == 3) && (max_w_ > 1920 || max_h_ > 1080);
     }
 
     switch (option_) {
