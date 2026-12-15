@@ -242,6 +242,7 @@ static int app_ipcam_Vi_Dev_Start(void) {
 
 static int app_ipcam_Vi_Dev_Stop(void) {
     CVI_S32 s32Ret;
+    CVI_S32 s32FirstErr = CVI_SUCCESS;
     VI_DEV ViDev;
 
     for (CVI_U32 i = 0; i < g_pstViCtx->u32WorkSnsCnt; i++) {
@@ -255,11 +256,11 @@ static int app_ipcam_Vi_Dev_Stop(void) {
 
         if (s32Ret != CVI_SUCCESS) {
             APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VI_DisableDev failed with %#x!\n", s32Ret);
-            return s32Ret;
+            if (s32FirstErr == CVI_SUCCESS) s32FirstErr = s32Ret;
         }
     }
 
-    return CVI_SUCCESS;
+    return s32FirstErr;
 }
 
 static int app_ipcam_Vi_Pipe_Start(void) {
@@ -298,6 +299,7 @@ static int app_ipcam_Vi_Pipe_Start(void) {
 
 static int app_ipcam_Vi_Pipe_Stop(void) {
     CVI_S32 s32Ret;
+    CVI_S32 s32FirstErr = CVI_SUCCESS;
     VI_PIPE ViPipe;
 
     for (CVI_U32 i = 0; i < g_pstViCtx->u32WorkSnsCnt; i++) {
@@ -313,18 +315,18 @@ static int app_ipcam_Vi_Pipe_Stop(void) {
             s32Ret = CVI_VI_StopPipe(ViPipe);
             if (s32Ret != CVI_SUCCESS) {
                 APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VI_StopPipe failed with %#x!\n", s32Ret);
-                return s32Ret;
+                if (s32FirstErr == CVI_SUCCESS) s32FirstErr = s32Ret;
             }
 
             s32Ret = CVI_VI_DestroyPipe(ViPipe);
             if (s32Ret != CVI_SUCCESS) {
                 APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VI_DestroyPipe failed with %#x!\n", s32Ret);
-                return s32Ret;
+                if (s32FirstErr == CVI_SUCCESS) s32FirstErr = s32Ret;
             }
         }
     }
 
-    return CVI_SUCCESS;
+    return s32FirstErr;
 }
 
 static int app_ipcam_Vi_Chn_Start() {
@@ -396,6 +398,7 @@ static int app_ipcam_Vi_Chn_Start() {
 
 static int app_ipcam_Vi_Chn_Stop(void) {
     CVI_S32 s32Ret;
+    CVI_S32 s32FirstErr = CVI_SUCCESS;
     VI_CHN ViChn;
     VI_PIPE ViPipe;
     VI_VPSS_MODE_E enMastPipeMode;
@@ -414,13 +417,13 @@ static int app_ipcam_Vi_Chn_Stop(void) {
                 s32Ret = CVI_VI_DisableChn(ViPipe, ViChn);
                 if (s32Ret != CVI_SUCCESS) {
                     APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VI_DisableChn failed with %#x!\n", s32Ret);
-                    return s32Ret;
+                    if (s32FirstErr == CVI_SUCCESS) s32FirstErr = s32Ret;
                 }
             }
         }
     }
 
-    return CVI_SUCCESS;
+    return s32FirstErr;
 }
 
 static int app_ipcam_Vi_Close(void) {
@@ -435,14 +438,47 @@ static int app_ipcam_Vi_Close(void) {
 }
 
 int app_ipcam_Vi_DeInit(void) {
-    APP_CHK_RET(app_ipcam_Vi_Isp_Stop(), "app_ipcam_Vi_Isp_Stop");
-    APP_CHK_RET(app_ipcam_Vi_Isp_DeInit(), "app_ipcam_Vi_Isp_DeInit");
-    APP_CHK_RET(app_ipcam_Vi_Chn_Stop(), "app_ipcam_Vi_Chn_Stop");
-    APP_CHK_RET(app_ipcam_Vi_Pipe_Stop(), "app_ipcam_Vi_Pipe_Stop");
-    APP_CHK_RET(app_ipcam_Vi_Dev_Stop(), "app_ipcam_Vi_Dev_Stop");
-    APP_CHK_RET(app_ipcam_Vi_Close(), "app_ipcam_Vi_Close");
+    /* Run every step even if one fails, so a single error does not leave
+     * the pipe, device or VI fd open for the next process. */
+    CVI_S32 s32Ret, s32FirstErr = CVI_SUCCESS;
 
-    return CVI_SUCCESS;
+    s32Ret = app_ipcam_Vi_Isp_Stop();
+    if (s32Ret != CVI_SUCCESS) {
+        APP_PROF_LOG_PRINT(LEVEL_ERROR, "app_ipcam_Vi_Isp_Stop failed with %#x\n", s32Ret);
+        if (s32FirstErr == CVI_SUCCESS) s32FirstErr = s32Ret;
+    }
+
+    s32Ret = app_ipcam_Vi_Isp_DeInit();
+    if (s32Ret != CVI_SUCCESS) {
+        APP_PROF_LOG_PRINT(LEVEL_ERROR, "app_ipcam_Vi_Isp_DeInit failed with %#x\n", s32Ret);
+        if (s32FirstErr == CVI_SUCCESS) s32FirstErr = s32Ret;
+    }
+
+    s32Ret = app_ipcam_Vi_Chn_Stop();
+    if (s32Ret != CVI_SUCCESS) {
+        APP_PROF_LOG_PRINT(LEVEL_ERROR, "app_ipcam_Vi_Chn_Stop failed with %#x\n", s32Ret);
+        if (s32FirstErr == CVI_SUCCESS) s32FirstErr = s32Ret;
+    }
+
+    s32Ret = app_ipcam_Vi_Pipe_Stop();
+    if (s32Ret != CVI_SUCCESS) {
+        APP_PROF_LOG_PRINT(LEVEL_ERROR, "app_ipcam_Vi_Pipe_Stop failed with %#x\n", s32Ret);
+        if (s32FirstErr == CVI_SUCCESS) s32FirstErr = s32Ret;
+    }
+
+    s32Ret = app_ipcam_Vi_Dev_Stop();
+    if (s32Ret != CVI_SUCCESS) {
+        APP_PROF_LOG_PRINT(LEVEL_ERROR, "app_ipcam_Vi_Dev_Stop failed with %#x\n", s32Ret);
+        if (s32FirstErr == CVI_SUCCESS) s32FirstErr = s32Ret;
+    }
+
+    s32Ret = app_ipcam_Vi_Close();
+    if (s32Ret != CVI_SUCCESS) {
+        APP_PROF_LOG_PRINT(LEVEL_ERROR, "app_ipcam_Vi_Close failed with %#x\n", s32Ret);
+        if (s32FirstErr == CVI_SUCCESS) s32FirstErr = s32Ret;
+    }
+
+    return s32FirstErr;
 }
 
 int app_ipcam_Vi_Init() {
@@ -475,7 +511,8 @@ int app_ipcam_Vi_Init() {
     s32Ret = app_ipcam_Vi_Pipe_Start();
     if (s32Ret != CVI_SUCCESS) {
         APP_PROF_LOG_PRINT(LEVEL_ERROR, "app_ipcam_Pipe_Start failed with %#x\n", s32Ret);
-        goto VI_EXIT1;
+        /* A pipe may have been created before StartPipe failed. */
+        goto VI_EXIT2;
     }
 
     s32Ret = app_ipcam_Vi_Isp_Init();
@@ -499,6 +536,7 @@ int app_ipcam_Vi_Init() {
     return CVI_SUCCESS;
 
 VI_EXIT4:
+    app_ipcam_Vi_Chn_Stop();
     app_ipcam_Vi_Isp_Stop();
 
 VI_EXIT3:
@@ -511,8 +549,8 @@ VI_EXIT1:
     app_ipcam_Vi_Dev_Stop();
 
 VI_EXIT0:
+    /* SYS belongs to the caller, which unwinds it. */
     app_ipcam_Vi_Close();
-    app_ipcam_Sys_DeInit();
 
     return s32Ret;
 }

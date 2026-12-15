@@ -105,10 +105,17 @@ static uint32_t get_frame_size(
 
 int app_ipcam_Sys_DeInit(void)
 {
-    APP_CHK_RET(CVI_VB_Exit()," Vb Exit");
-    APP_CHK_RET(CVI_SYS_Exit()," Systerm Exit");
+    /* CVI_SYS_Exit must run even if CVI_VB_Exit fails. */
+    CVI_S32 s32Ret = CVI_VB_Exit();
+    if (s32Ret != CVI_SUCCESS) {
+        APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VB_Exit failed with %#x\n", s32Ret);
+    }
+    CVI_S32 s32SysRet = CVI_SYS_Exit();
+    if (s32SysRet != CVI_SUCCESS) {
+        APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_SYS_Exit failed with %#x\n", s32SysRet);
+    }
 
-    return CVI_SUCCESS;
+    return s32Ret != CVI_SUCCESS ? s32Ret : s32SysRet;
 }
 
 /// pass resolution and blkcnt directly for now

@@ -25,6 +25,8 @@ typedef struct APP_VPSS_GRP_CFG_S {
     CVI_U32	aAttachPool[VPSS_MAX_PHY_CHN_NUM];
     CVI_BOOL bBindMode;
     MMF_CHN_S astChn[2];
+    CVI_BOOL bStarted;  /* update by coding: CVI_VPSS_StartGrp succeeded */
+    CVI_BOOL bBound;    /* update by coding: CVI_SYS_Bind succeeded */
 } APP_VPSS_GRP_CFG_T;
 
 typedef struct APP_PARAM_VPSS_CFG_S {
