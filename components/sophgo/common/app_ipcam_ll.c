@@ -234,10 +234,7 @@ int app_ipcam_LList_Data_Init(void **pCtx, void *pParam)
     return s32Ret;
 
 EXIT:
-    if(pDataCtx != NULL) {
-        free(pDataCtx);
-    }
-    pDataCtx->bRunStatus = false;
+    free(pDataCtx);
 
     return s32Ret;
 }
