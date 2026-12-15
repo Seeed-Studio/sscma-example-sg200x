@@ -304,6 +304,12 @@ static int app_ipcam_Vi_Pipe_Stop(void) {
         APP_PARAM_PIPE_CFG_T* psPipeCfg = &g_pstViCtx->astPipeInfo[i];
         for (int j = 0; j < WDR_MAX_PIPE_NUM; j++) {
             ViPipe = psPipeCfg->aPipe[j];
+            /* Unused WDR slots are -1, and the SDK only checks the upper
+             * bound of the pipe id before indexing with it. Use the same
+             * range check as app_ipcam_Vi_Pipe_Start. */
+            if (ViPipe < 0 || ViPipe >= WDR_MAX_PIPE_NUM) {
+                continue;
+            }
             s32Ret = CVI_VI_StopPipe(ViPipe);
             if (s32Ret != CVI_SUCCESS) {
                 APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VI_StopPipe failed with %#x!\n", s32Ret);
