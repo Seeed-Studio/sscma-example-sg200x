@@ -210,8 +210,6 @@ typedef struct APP_VENC_CHN_CFG_T {
     CVI_CHAR SavePath[32];
     // volatile CVI_S32 savePic;
     CVI_BOOL no_need_venc;
-    CVI_BOOL bCreate;   /* update by coding: CVI_VENC_CreateChn succeeded */
-    CVI_BOOL bBound;    /* update by coding: CVI_SYS_Bind to this channel succeeded */
 } APP_VENC_CHN_CFG_S;
 
 typedef struct APP_VENC_ROI_CFG_T {

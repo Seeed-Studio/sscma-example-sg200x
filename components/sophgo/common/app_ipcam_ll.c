@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
 #include <pthread.h>
 #include <sys/prctl.h>
 #include <unistd.h>
@@ -97,6 +98,15 @@ int app_ipcam_LList_Data_Pop(void **pData, void *pArgs)
     return 0;
 }
 
+static bool llist_is_running(APP_DATA_CTX_S *pstDataCtx)
+{
+    bool running;
+    pthread_mutex_lock(&pstDataCtx->mutex);
+    running = pstDataCtx->bRunStatus;
+    pthread_mutex_unlock(&pstDataCtx->mutex);
+    return running;
+}
+
 int app_ipcam_LList_Data_Push(void *pData, void *pArgs)
 {
     if (pData == NULL || pArgs == NULL) {
@@ -108,7 +118,7 @@ int app_ipcam_LList_Data_Push(void *pData, void *pArgs)
     APP_DATA_PARAM_S *pstDataParam = &pstDataCtx->stDataParam;
     APP_DATA_LL_S *pHead = &pstDataCtx->stHead;
 
-    if (!pstDataCtx->bRunStatus) {
+    if (!llist_is_running(pstDataCtx)) {
         printf("Link List Cache Not Running Now!!\n");
         return -1;
     }
@@ -130,14 +140,19 @@ int app_ipcam_LList_Data_Push(void *pData, void *pArgs)
 
     // read depth under the mutex: it is updated by Pop/Push on other threads
     bool bNeedDrop = false;
+    int depth = 0;
     pthread_mutex_lock(&pstDataCtx->mutex);
-    bNeedDrop = (pstDataCtx->LListDepth > LL_DATA_CACHE_DEPTH_MAX);
+    depth = pstDataCtx->LListDepth;
+    bNeedDrop = (depth > LL_DATA_CACHE_DEPTH_MAX);
     pthread_mutex_unlock(&pstDataCtx->mutex);
 
     if (bNeedDrop) {
         void *pDataDrop = NULL;
-        printf("LL cache is full and drop data. (LList depth:%d > Max:%d) \n", pstDataCtx->LListDepth, LL_DATA_CACHE_DEPTH_MAX);
+        printf("LL cache is full and drop data. (LList depth:%d > Max:%d) \n", depth, LL_DATA_CACHE_DEPTH_MAX);
         if (app_ipcam_LList_Data_Pop(&pDataDrop, pArgs) != 0) {
+            if (pNewNode->pData && pstDataParam->fpDataFree) {
+                pstDataParam->fpDataFree(&pNewNode->pData);
+            }
             free(pNewNode);
             printf("LL data drop failded!\n");
             return -1;
@@ -151,13 +166,16 @@ int app_ipcam_LList_Data_Push(void *pData, void *pArgs)
     }
 
     pthread_mutex_lock(&pstDataCtx->mutex);
-    APP_LINK_LIST_S *pHeadLink = &pHead->link;
-    APP_LINK_LIST_S *pNodeLink = &pNewNode->link;
-    if (pHeadLink == NULL || pNodeLink == NULL) {
-        printf(" pHeadLink or pNodeLink is NULL\n");
+    if (!pstDataCtx->bRunStatus) {
         pthread_mutex_unlock(&pstDataCtx->mutex);
+        if (pNewNode->pData && pstDataParam->fpDataFree) {
+            pstDataParam->fpDataFree(&pNewNode->pData);
+        }
+        free(pNewNode);
         return -1;
     }
+    APP_LINK_LIST_S *pHeadLink = &pHead->link;
+    APP_LINK_LIST_S *pNodeLink = &pNewNode->link;
 
     LINK_LIST_DATA_PUSH_TAIL(pHeadLink, pNodeLink);
 
@@ -178,7 +196,7 @@ static void *Thread_LList_Data_Consume(void *pArgs)
 
     sprintf(TaskName, "DataConsume");
     prctl(PR_SET_NAME, TaskName, 0, 0, 0);
-    while(pstDataCtx->bRunStatus) {
+    while(llist_is_running(pstDataCtx)) {
         if(app_ipcam_LList_Data_Pop(&pData, pArgs) == 0) {
             if(pData != NULL) {
                 if(pstDataParam->fpDataHandle) {
@@ -226,17 +244,13 @@ int app_ipcam_LList_Data_Init(void **pCtx, void *pParam)
                             (void *)pDataCtx);
     if (s32Ret != 0) {
         pthread_mutex_destroy(&pDataCtx->mutex);
-        goto EXIT;
+        free(pDataCtx);
+        return -EIO;
     }
 
     *pCtx = pDataCtx;
 
-    return s32Ret;
-
-EXIT:
-    free(pDataCtx);
-
-    return s32Ret;
+    return 0;
 }
 
 int app_ipcam_LList_Data_DeInit(void * *pCtx)
@@ -250,9 +264,14 @@ int app_ipcam_LList_Data_DeInit(void * *pCtx)
     APP_DATA_PARAM_S *pstDataParam = &pstDataCtx->stDataParam;
 
     void *pDataDrop = NULL;
+    pthread_mutex_lock(&pstDataCtx->mutex);
     pstDataCtx->bRunStatus = false;
+    pthread_mutex_unlock(&pstDataCtx->mutex);
 
-    pthread_join(pstDataCtx->pthread_id, NULL);
+    int rc = pthread_join(pstDataCtx->pthread_id, NULL);
+    if (rc != 0) {
+        return (rc > 0) ? -rc : rc;
+    }
 
     while(app_ipcam_LList_Data_Pop(&pDataDrop, *pCtx) == 0) {
         if(pDataDrop) {

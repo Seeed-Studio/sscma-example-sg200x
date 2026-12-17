@@ -1,7 +1,8 @@
+#include <string.h>
 #include "cvi_vb.h"
 #include "cvi_buffer.h"
 
-#include "app_ipcam_paramparse.h"
+#include "video_internal.h"
 
 /**************************************************************************
  *                              M A C R O S                               *
@@ -32,12 +33,17 @@ APP_PARAM_SYS_CFG_S *app_ipcam_Sys_Param_Get(void)
     return g_pstSysAttrCfg;
 }
 
+bool video_sys_is_empty(void)
+{
+    return g_rt.sys.stage == SYS_EMPTY &&
+           !g_rt.sys.sys_init_uncertain &&
+           !g_rt.sys.sys_exit_uncertain &&
+           !g_rt.sys.vb_exit_uncertain;
+}
+
 static int COMM_SYS_Init(VB_CONFIG_S *pstVbConfig)
 {
     CVI_S32 s32Ret = CVI_FAILURE;
-
-    CVI_SYS_Exit();
-    CVI_VB_Exit();
 
     if (pstVbConfig == NULL) {
         APP_PROF_LOG_PRINT(LEVEL_INFO, "input parameter is null, it is invaild!\n");
@@ -49,17 +55,22 @@ static int COMM_SYS_Init(VB_CONFIG_S *pstVbConfig)
         APP_PROF_LOG_PRINT(LEVEL_INFO, "CVI_VB_SetConf failed!\n");
         return s32Ret;
     }
+    g_rt.sys.stage = SYS_VB_CONFIGURED;
 
     s32Ret = CVI_VB_Init();
+    g_rt.sys.stage = SYS_VB_INITED; /* cvi_vb.c sets vb_inited before ioctl; must attempt VB_Exit */
     if (s32Ret != CVI_SUCCESS) {
         APP_PROF_LOG_PRINT(LEVEL_INFO, "CVI_VB_Init failed!\n");
         return s32Ret;
     }
 
+    video_isp_register_thermal_cb();
+
     s32Ret = CVI_SYS_Init();
+    g_rt.sys.stage = SYS_SYS_INITED; /* cvi_sys.c may open fds before _SYS_MMAP fails */
     if (s32Ret != CVI_SUCCESS) {
+        g_rt.sys.sys_init_uncertain = true; /* devm_fd may remain open while devm_cached_fd < 0 */
         APP_PROF_LOG_PRINT(LEVEL_INFO, "CVI_SYS_Init failed!\n");
-        CVI_VB_Exit();
         return s32Ret;
     }
 
@@ -103,36 +114,73 @@ static uint32_t get_frame_size(
     #endif
 }
 
-int app_ipcam_Sys_DeInit(void)
+int video_sys_teardown_locked(void)
 {
-    /* CVI_SYS_Exit must run even if CVI_VB_Exit fails. */
-    CVI_S32 s32Ret = CVI_VB_Exit();
-    if (s32Ret != CVI_SUCCESS) {
-        APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VB_Exit failed with %#x\n", s32Ret);
+    if (!video_venc_is_empty() || !video_vpss_is_empty() ||
+        !video_vi_isp_is_empty() || g_rt.vi.vi_open) {
+        return -EBUSY;
     }
-    CVI_S32 s32SysRet = CVI_SYS_Exit();
-    if (s32SysRet != CVI_SUCCESS) {
-        APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_SYS_Exit failed with %#x\n", s32SysRet);
+    if (g_rt.sys.vb_exit_uncertain) {
+        return -EIO;
     }
-
-    return s32Ret != CVI_SUCCESS ? s32Ret : s32SysRet;
+    if (g_rt.sys.stage >= SYS_SYS_INITED || g_rt.sys.sys_exit_uncertain) {
+        CVI_S32 rc = CVI_SYS_Exit();
+        if (rc != CVI_SUCCESS) {
+            g_rt.sys.sys_exit_uncertain = true;
+            APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_SYS_Exit failed with %#x\n", rc);
+            return rc;
+        }
+        g_rt.sys.sys_exit_uncertain = false;
+        g_rt.sys.stage = SYS_VB_INITED;
+    }
+    if (g_rt.sys.stage >= SYS_VB_INITED) {
+        CVI_S32 rc = CVI_VB_Exit();
+        if (rc != CVI_SUCCESS) {
+            g_rt.sys.vb_exit_uncertain = true;
+            APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VB_Exit failed with %#x\n", rc);
+            return rc;
+        }
+        g_rt.sys.vb_exit_uncertain = false;
+    }
+    g_rt.sys.stage = SYS_EMPTY;
+    if (g_rt.sys.sys_init_uncertain) {
+        return -EIO;
+    }
+    return CVI_SUCCESS;
 }
 
-/// pass resolution and blkcnt directly for now
-/// and assuming yuv420 for now
-/// TODO: refactor to attribute struct
-int app_ipcam_Sys_Init(void)
+int app_ipcam_Sys_DeInit(void)
+{
+    if (tls_in_video_cb) return -EDEADLK;
+    pthread_mutex_lock(&g_rt_lock);
+    int auth = video_legacy_authorize_locked(VIDEO_LEGACY_SYS_DEINIT);
+    if (auth != 0) {
+        pthread_mutex_unlock(&g_rt_lock);
+        return auth;
+    }
+    int ret = video_sys_teardown_locked();
+    video_legacy_finish_locked(ret);
+    pthread_mutex_unlock(&g_rt_lock);
+    return ret;
+}
+
+int video_sys_init_locked(void)
 {
     APP_PROF_LOG_PRINT(LEVEL_INFO, "system init ------------------> start \n");
-    
-    int ret = CVI_SUCCESS;
 
-    ret = CVI_VI_SetDevNum(app_ipcam_Vi_Param_Get()->u32WorkSnsCnt);
-    if (ret != CVI_SUCCESS) {
-        APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VI_SetDevNum_%d failed with %#x\n", app_ipcam_Vi_Param_Get()->u32WorkSnsCnt, ret);
-        goto error;
+    if (!video_sys_is_empty()) {
+        return -EBUSY;
     }
-    APP_PARAM_SYS_CFG_S *pattr = app_ipcam_Sys_Param_Get();
+
+    int ret = CVI_SUCCESS;
+    const APP_PARAM_SYS_CFG_S *pattr = &g_rt.snap.sys;
+
+    ret = CVI_VI_SetDevNum(g_rt.snap.vi.u32WorkSnsCnt);
+    if (ret != CVI_SUCCESS) {
+        APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VI_SetDevNum_%d failed with %#x\n", g_rt.snap.vi.u32WorkSnsCnt, ret);
+        return ret;
+    }
+    g_rt.sys.stage = SYS_DEV_NUM_SET;
 
     //struct sigaction sa;
     //memset(&sa, 0, sizeof(struct sigaction));
@@ -145,7 +193,10 @@ int app_ipcam_Sys_Init(void)
     VB_CONFIG_S      stVbConf;
     memset(&stVbConf, 0, sizeof(VB_CONFIG_S));
 
-    for (unsigned i = 0; i < pattr->vb_pool_num; i++) {
+    uint32_t pool_cnt = pattr->vb_pool_num;
+    if (pool_cnt > APP_IPCAM_VB_POOL_MAX_NUM) pool_cnt = APP_IPCAM_VB_POOL_MAX_NUM;
+    if (pool_cnt > VB_MAX_COMM_POOLS) pool_cnt = VB_MAX_COMM_POOLS;
+    for (unsigned i = 0; i < pool_cnt; i++) {
         uint32_t blk_size = get_frame_size(
                     pattr->vb_pool[i].width,
                     pattr->vb_pool[i].height,
@@ -166,28 +217,46 @@ int app_ipcam_Sys_Init(void)
     CVI_S32 rc = COMM_SYS_Init(&stVbConf);
     if (rc != CVI_SUCCESS) {
         APP_PROF_LOG_PRINT(LEVEL_INFO, "COMM_SYS_Init fail, rc = %#x\n", rc);
-        ret = APP_IPCAM_ERR_FAILURE;
-        goto error;
+        return rc;
     }
 
     rc = CVI_SYS_SetVIVPSSMode(&pattr->stVIVPSSMode);
     if (rc != CVI_SUCCESS) {
         APP_PROF_LOG_PRINT(LEVEL_INFO, "CVI_SYS_SetVIVPSSMode failed with %#x\n", rc);
-        ret = APP_IPCAM_ERR_FAILURE;
-        goto error;
+        return rc;
     }
+    g_rt.sys.stage = SYS_VIVPSS_SET;
 
     rc = CVI_SYS_SetVPSSModeEx(&pattr->stVPSSMode);
     if (rc != CVI_SUCCESS) {
         APP_PROF_LOG_PRINT(LEVEL_INFO, "CVI_SYS_SetVPSSModeEx failed with %#x\n", rc);
-        ret = APP_IPCAM_ERR_FAILURE;
-        goto error;
+        return rc;
     }
+    g_rt.sys.stage = SYS_READY;
 
     APP_PROF_LOG_PRINT(LEVEL_INFO, "system init ------------------> done \n");
-    return ret;
+    return CVI_SUCCESS;
+}
 
-error:
-    app_ipcam_Sys_DeInit();
+int app_ipcam_Sys_Init(void)
+{
+    if (tls_in_video_cb) return -EDEADLK;
+    pthread_mutex_lock(&g_rt_lock);
+    int auth = video_legacy_authorize_locked(VIDEO_LEGACY_SYS_INIT);
+    if (auth != 0) {
+        pthread_mutex_unlock(&g_rt_lock);
+        return auth;
+    }
+    pthread_mutex_lock(&g_cfg_lock);
+    g_rt.snap.sys = *app_ipcam_Sys_Param_Get();
+    g_rt.snap.vi  = *app_ipcam_Vi_Param_Get();
+    pthread_mutex_unlock(&g_cfg_lock);
+
+    int ret = video_sys_init_locked();
+    if (ret != CVI_SUCCESS) {
+        video_sys_teardown_locked();
+    }
+    video_legacy_finish_locked(ret);
+    pthread_mutex_unlock(&g_rt_lock);
     return ret;
 }

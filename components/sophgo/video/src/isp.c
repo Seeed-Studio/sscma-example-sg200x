@@ -1,4 +1,7 @@
+#include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/prctl.h>
 #include <unistd.h>
 
@@ -7,7 +10,7 @@
 #include <cvi_awb.h>
 #include <cvi_bin.h>
 
-#include "app_ipcam_paramparse.h"
+#include "video_internal.h"
 
 /**************************************************************************
  *                              M A C R O S                               *
@@ -35,7 +38,42 @@
 /**************************************************************************
  *                         G L O B A L    D A T A                         *
  **************************************************************************/
-static pthread_t g_IspPid[VI_MAX_DEV_NUM];
+static pthread_mutex_t g_thermal_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool g_thermal_isp_active[VI_MAX_DEV_NUM] = {false};
+static VI_PIPE g_thermal_pipe_id[VI_MAX_DEV_NUM] = {0};
+static CVI_FLOAT g_thermal_cfg_fps[VI_MAX_DEV_NUM] = {0.0f};
+static bool g_thermal_req_valid = false;
+static int g_thermal_req_fps = 0;
+static pthread_once_t g_isp_sync_once = PTHREAD_ONCE_INIT;
+
+static void isp_sync_once_init(void)
+{
+    for (uint32_t i = 0; i < VI_MAX_DEV_NUM; i++) {
+        pthread_mutex_init(&g_rt.isp[i].sync_lock, NULL);
+        pthread_cond_init(&g_rt.isp[i].sync_cond, NULL);
+    }
+}
+
+bool video_isp_is_empty(uint32_t idx)
+{
+    if (idx >= VI_MAX_DEV_NUM) {
+        return true;
+    }
+    const isp_runtime_t *rt = &g_rt.isp[idx];
+    return !rt->ae_reg && !rt->awb_reg && !rt->mem_inited &&
+           !rt->isp_inited && !rt->thread_joinable &&
+           rt->exit_state != ISP_EXIT_UNCERTAIN;
+}
+
+static bool isp_worker_is_empty(uint32_t idx)
+{
+    if (idx >= VI_MAX_DEV_NUM) {
+        return true;
+    }
+    const isp_runtime_t *rt = &g_rt.isp[idx];
+    return !rt->thread_joinable && !rt->isp_inited &&
+           !rt->mem_inited && rt->exit_state != ISP_EXIT_UNCERTAIN;
+}
 
 #ifdef SUPPORT_ISP_PQTOOL
 static CVI_BOOL bISPDaemon = CVI_FALSE;
@@ -195,8 +233,11 @@ static CVI_VOID app_ipcam_RawDump_Unload(CVI_VOID)
 static int app_ipcam_Vi_framerate_Set(VI_PIPE ViPipe, CVI_S32 framerate)
 {
     ISP_PUB_ATTR_S pubAttr = {0};
-
-    CVI_ISP_GetPubAttr(ViPipe, &pubAttr);
+    CVI_S32 s32Ret = CVI_ISP_GetPubAttr(ViPipe, &pubAttr);
+    if (s32Ret != CVI_SUCCESS) {
+        APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_ISP_GetPubAttr(%d) failed with %#x\n", ViPipe, s32Ret);
+        return s32Ret;
+    }
 
     pubAttr.f32FrameRate = (CVI_FLOAT)framerate;
 
@@ -274,7 +315,7 @@ CVI_U8 app_ipcam_Framerate_Get(CVI_U8 viPipe)
 }
 #endif
 
-int app_ipcam_Vi_Isp_Init(void)
+int video_isp_init_locked(void)
 {
     CVI_S32 s32Ret;
     VI_PIPE              ViPipe;
@@ -284,22 +325,32 @@ int app_ipcam_Vi_Isp_Init(void)
     ALG_LIB_S            stAeLib;
     ALG_LIB_S            stAwbLib;
 
-    APP_PARAM_VI_CTX_S *g_pstViCtx = app_ipcam_Vi_Param_Get();
+    const APP_PARAM_VI_CTX_S *g_pstViCtx = &g_rt.snap.vi;
+    if (g_pstViCtx->u32WorkSnsCnt > VI_MAX_DEV_NUM) {
+        return -EINVAL;
+    }
 
     for (CVI_U32 i = 0; i < g_pstViCtx->u32WorkSnsCnt; i++) {
-        APP_PARAM_SNS_CFG_T *pstSnsCfg = &g_pstViCtx->astSensorCfg[i];
-        APP_PARAM_CHN_CFG_T *pstChnCfg = &g_pstViCtx->astChnInfo[i];
+        const APP_PARAM_SNS_CFG_T *pstSnsCfg = &g_pstViCtx->astSensorCfg[i];
+        const APP_PARAM_CHN_CFG_T *pstChnCfg = &g_pstViCtx->astChnInfo[i];
+        if (pstChnCfg->s32ChnId < 0 || pstChnCfg->s32ChnId >= VI_MAX_DEV_NUM) {
+            return -EINVAL;
+        }
         ViPipe = pstChnCfg->s32ChnId;
+        isp_runtime_t *rt = &g_rt.isp[i];
+        rt->vi_pipe = ViPipe;
 
         stAeLib.s32Id = ViPipe;
         strcpy(stAeLib.acLibName, CVI_AE_LIB_NAME);//, sizeof(CVI_AE_LIB_NAME));
         s32Ret = CVI_AE_Register(ViPipe, &stAeLib);
         APP_IPCAM_CHECK_RET(s32Ret, "AE Algo register fail, ViPipe[%d]\n", ViPipe);
+        rt->ae_reg = true;
 
         stAwbLib.s32Id = ViPipe;
         strcpy(stAwbLib.acLibName, CVI_AWB_LIB_NAME);//, sizeof(CVI_AWB_LIB_NAME));
         s32Ret = CVI_AWB_Register(ViPipe, &stAwbLib);
         APP_IPCAM_CHECK_RET(s32Ret, "AWB Algo register fail, ViPipe[%d]\n", ViPipe);
+        rt->awb_reg = true;
 
         memset(&stBindAttr, 0, sizeof(ISP_BIND_ATTR_S));
         stBindAttr.sensorId = 0;
@@ -312,6 +363,7 @@ int app_ipcam_Vi_Isp_Init(void)
 
         s32Ret = CVI_ISP_MemInit(ViPipe);
         APP_IPCAM_CHECK_RET(s32Ret, "Init Ext memory fail, ViPipe[%d]\n", ViPipe);
+        rt->mem_inited = true;
 
         s32Ret = app_ipcam_Isp_PubAttr_Get(pstSnsCfg->enSnsType, &stPubAttr);
         APP_IPCAM_CHECK_RET(s32Ret, "app_ipcam_Isp_PubAttr_Get(%d) failed!\n", ViPipe);
@@ -406,6 +458,7 @@ int app_ipcam_Vi_Isp_Init(void)
 
         s32Ret = CVI_ISP_Init(ViPipe);
         APP_IPCAM_CHECK_RET(s32Ret, "ISP Init fail, ViPipe[%d]\n", ViPipe);
+        rt->isp_inited = true;
 
         s32Ret = app_ipcam_PQBin_Load(PQ_BIN_SDR);
         if (s32Ret != CVI_SUCCESS) {
@@ -416,132 +469,145 @@ int app_ipcam_Vi_Isp_Init(void)
     return CVI_SUCCESS;
 }
 
-int app_ipcam_Vi_Isp_DeInit(void)
+static void callback_FPS(int fps)
 {
-    CVI_S32 s32Ret;
-    CVI_S32 s32FirstErr = CVI_SUCCESS;
-    VI_PIPE              ViPipe;
-    ALG_LIB_S            ae_lib;
-    ALG_LIB_S            awb_lib;
-
-    ISP_SNS_OBJ_S *pfnSnsObj = CVI_NULL;
-    APP_PARAM_VI_CTX_S *g_pstViCtx = app_ipcam_Vi_Param_Get();
-
-    for (CVI_U32 i = 0; i < g_pstViCtx->u32WorkSnsCnt; i++) {
-        APP_PARAM_SNS_CFG_T *pstSnsCfg = &g_pstViCtx->astSensorCfg[i];
-        APP_PARAM_CHN_CFG_T *pstChnCfg = &g_pstViCtx->astChnInfo[i];
-        ViPipe = pstChnCfg->s32ChnId;
-
-        pfnSnsObj = app_ipcam_SnsObj_Get(pstSnsCfg->enSnsType);
-        if (pfnSnsObj == CVI_NULL) {
-            APP_PROF_LOG_PRINT(LEVEL_ERROR,"sensor obj(%d) is null\n", ViPipe);
-            if (s32FirstErr == CVI_SUCCESS) s32FirstErr = CVI_FAILURE;
+    pthread_mutex_lock(&g_thermal_lock);
+    g_thermal_req_valid = true;
+    g_thermal_req_fps = fps;
+    for (CVI_U32 i = 0; i < VI_MAX_DEV_NUM; i++) {
+        if (!g_thermal_isp_active[i]) {
+            continue;
+        }
+        ISP_PUB_ATTR_S pubAttr = {0};
+        VI_PIPE pipe = g_thermal_pipe_id[i];
+        CVI_FLOAT target_fps = (fps == 0) ? g_thermal_cfg_fps[i] : (CVI_FLOAT)fps;
+        if (target_fps <= 0.0f) {
             continue;
         }
 
-        ae_lib.s32Id = ViPipe;
-        awb_lib.s32Id = ViPipe;
-
-        strcpy(ae_lib.acLibName, CVI_AE_LIB_NAME);//, sizeof(CVI_AE_LIB_NAME));
-        strcpy(awb_lib.acLibName, CVI_AWB_LIB_NAME);//, sizeof(CVI_AWB_LIB_NAME));
-
-        /* Unregister AE/AWB even if the sensor callback unregister fails. */
-        s32Ret = pfnSnsObj->pfnUnRegisterCallback(ViPipe, &ae_lib, &awb_lib);
-        if (s32Ret != CVI_SUCCESS) {
-            APP_PROF_LOG_PRINT(LEVEL_ERROR, "pfnUnRegisterCallback(%d) failed with %#x\n", ViPipe, s32Ret);
-            if (s32FirstErr == CVI_SUCCESS) s32FirstErr = s32Ret;
+        if (CVI_ISP_GetPubAttr(pipe, &pubAttr) != CVI_SUCCESS) {
+            continue;
         }
-
-        s32Ret = CVI_AE_UnRegister(ViPipe, &ae_lib);
-        if (s32Ret != CVI_SUCCESS) {
-            APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_AE_UnRegister(%d) failed with %#x\n", ViPipe, s32Ret);
-            if (s32FirstErr == CVI_SUCCESS) s32FirstErr = s32Ret;
-        }
-
-        s32Ret = CVI_AWB_UnRegister(ViPipe, &awb_lib);
-        if (s32Ret != CVI_SUCCESS) {
-            APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_AWB_UnRegister(%d) failed with %#x\n", ViPipe, s32Ret);
-            if (s32FirstErr == CVI_SUCCESS) s32FirstErr = s32Ret;
+        pubAttr.f32FrameRate = target_fps;
+        if (CVI_ISP_SetPubAttr(pipe, &pubAttr) != CVI_SUCCESS) {
+            APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_ISP_SetPubAttr(%d) failed in thermal callback\n", pipe);
         }
     }
-    return s32FirstErr;
-
+    pthread_mutex_unlock(&g_thermal_lock);
 }
 
-static void callback_FPS(int fps)
+void video_isp_register_thermal_cb(void)
 {
-    static CVI_FLOAT uMaxFPS[VI_MAX_DEV_NUM] = {0};
-    CVI_U32 i;
-
-    for (i = 0; i < VI_MAX_DEV_NUM && g_IspPid[i]; i++) {
-        ISP_PUB_ATTR_S pubAttr = {0};
-
-        CVI_ISP_GetPubAttr(i, &pubAttr);
-        if (uMaxFPS[i] == 0) {
-            uMaxFPS[i] = pubAttr.f32FrameRate;
-        }
-        if (fps == 0) {
-            pubAttr.f32FrameRate = uMaxFPS[i];
-        } else {
-            pubAttr.f32FrameRate = (CVI_FLOAT) fps;
-        }
-        CVI_ISP_SetPubAttr(i, &pubAttr);
+    pthread_mutex_lock(&g_thermal_lock);
+    g_thermal_req_valid = false;
+    g_thermal_req_fps = 0;
+    for (CVI_U32 i = 0; i < VI_MAX_DEV_NUM; i++) {
+        g_thermal_isp_active[i] = false;
+        g_thermal_cfg_fps[i] = 0.0f;
     }
+    pthread_mutex_unlock(&g_thermal_lock);
+    CVI_SYS_RegisterThermalCallback(callback_FPS);
 }
 
 static void *ISP_Thread(void *arg)
 {
-    CVI_S32 s32Ret;
-    VI_PIPE ViPipe = *(VI_PIPE *)arg;
+    VI_PIPE *p_pipe = (VI_PIPE *)arg;
+    isp_runtime_t *rt = (isp_runtime_t *)((char *)p_pipe - offsetof(isp_runtime_t, vi_pipe));
+    uint32_t idx = (uint32_t)(rt - g_rt.isp);
+    VI_PIPE ViPipe = *p_pipe;
     char szThreadName[20];
 
     snprintf(szThreadName, sizeof(szThreadName), "ISP%d_RUN", ViPipe);
     prctl(PR_SET_NAME, szThreadName, 0, 0, 0);
 
-    // if (ViPipe > 0) {
-    //     APP_PROF_LOG_PRINT(LEVEL_ERROR,"ISP Dev %d return\n", ViPipe);
-    //     return CVI_NULL;
-    // }
-
-    CVI_SYS_RegisterThermalCallback(callback_FPS);
+    pthread_mutex_lock(&rt->sync_lock);
+    if (rt->stop_req) {
+        rt->w_state = ISP_W_EXITED;
+        pthread_mutex_lock(&g_thermal_lock);
+        g_thermal_isp_active[idx] = false;
+        g_thermal_cfg_fps[idx] = 0.0f;
+        pthread_mutex_unlock(&g_thermal_lock);
+        pthread_cond_broadcast(&rt->sync_cond);
+        pthread_mutex_unlock(&rt->sync_lock);
+        return CVI_NULL;
+    }
+    rt->w_state = ISP_W_RUNNING;
+    pthread_cond_broadcast(&rt->sync_cond);
+    pthread_mutex_unlock(&rt->sync_lock);
 
     APP_PROF_LOG_PRINT(LEVEL_INFO, "ISP Dev %d running!\n", ViPipe);
-    s32Ret = CVI_ISP_Run(ViPipe);
+    CVI_S32 s32Ret = CVI_ISP_Run(ViPipe);
     if (s32Ret != 0) {
-        APP_PROF_LOG_PRINT(LEVEL_ERROR,"CVI_ISP_Run(%d) failed with %#x!\n", ViPipe, s32Ret);
+        APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_ISP_Run(%d) failed with %#x!\n", ViPipe, s32Ret);
     }
+
+    pthread_mutex_lock(&rt->sync_lock);
+    rt->w_state = ISP_W_EXITED;
+    pthread_mutex_lock(&g_thermal_lock);
+    g_thermal_isp_active[idx] = false;
+    g_thermal_cfg_fps[idx] = 0.0f;
+    pthread_mutex_unlock(&g_thermal_lock);
+    pthread_cond_broadcast(&rt->sync_cond);
+    pthread_mutex_unlock(&rt->sync_lock);
 
     return CVI_NULL;
 }
 
-int app_ipcam_Vi_Isp_Start(void)
+int video_isp_start_locked(void)
 {
     CVI_S32 s32Ret;
     struct sched_param param;
     pthread_attr_t attr;
 
-    VI_PIPE ViPipe;
-    APP_PARAM_VI_CTX_S *g_pstViCtx = app_ipcam_Vi_Param_Get();
+    pthread_once(&g_isp_sync_once, isp_sync_once_init);
 
-    for (CVI_U32 i = 0; i < g_pstViCtx->u32WorkSnsCnt; i++) {
-        APP_PARAM_SNS_CFG_T *pstSnsCfg = &g_pstViCtx->astSensorCfg[i];
-        APP_PARAM_CHN_CFG_T *pstChnCfg = &g_pstViCtx->astChnInfo[i];
-        ViPipe = pstChnCfg->s32ChnId;
+    const APP_PARAM_VI_CTX_S *vi_cfg = &g_rt.snap.vi;
+    uint32_t sns_cnt = vi_cfg->u32WorkSnsCnt;
+    if (sns_cnt > VI_MAX_DEV_NUM) {
+        return -EINVAL;
+    }
+
+    for (CVI_U32 i = 0; i < sns_cnt; i++) {
+        const APP_PARAM_CHN_CFG_T *pstChnCfg = &vi_cfg->astChnInfo[i];
+        if (pstChnCfg->s32ChnId < 0 || pstChnCfg->s32ChnId >= VI_MAX_DEV_NUM) {
+            return -EINVAL;
+        }
+        isp_runtime_t *rt = &g_rt.isp[i];
+        if (!rt->isp_inited || rt->thread_joinable || rt->exit_state != ISP_EXIT_NONE) {
+            return -EPERM;
+        }
+        rt->vi_pipe = pstChnCfg->s32ChnId;
+
+        pthread_mutex_lock(&rt->sync_lock);
+        rt->w_state    = ISP_W_STARTING;
+        rt->stop_req   = false;
+        rt->exit_state = ISP_EXIT_NONE;
+        pthread_mutex_unlock(&rt->sync_lock);
 
         param.sched_priority = 80;
         pthread_attr_init(&attr);
         pthread_attr_setschedpolicy(&attr, SCHED_RR);
         pthread_attr_setschedparam(&attr, &param);
         pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
-        s32Ret = pthread_create(&g_IspPid[ViPipe], &attr, ISP_Thread, (void *)&pstSnsCfg->s32SnsId);
-        APP_IPCAM_CHECK_RET(s32Ret, "create isp running thread(%d) fail\n", ViPipe);
+        s32Ret = pthread_create(&rt->tid, &attr, ISP_Thread, (void *)&rt->vi_pipe);
+        pthread_attr_destroy(&attr);
+        if (s32Ret != 0) {
+            pthread_mutex_lock(&rt->sync_lock);
+            rt->w_state = ISP_W_IDLE;
+            pthread_mutex_unlock(&rt->sync_lock);
+
+            rt->thread_joinable = false;
+            APP_PROF_LOG_PRINT(LEVEL_ERROR, "create isp running thread(%d) fail: %d\n", rt->vi_pipe, s32Ret);
+            return -EIO;
+        }
+        rt->thread_joinable = true;
     }
 
     VI_DEV_ATTR_S pstDevAttr;
-    for (CVI_U32 i = 0; i < g_pstViCtx->u32WorkSnsCnt; i++) {
-        APP_PARAM_SNS_CFG_T *pstSnsCfg = &g_pstViCtx->astSensorCfg[i];
-        APP_PARAM_CHN_CFG_T *pstChnCfg = &g_pstViCtx->astChnInfo[i];
-        ViPipe = pstChnCfg->s32ChnId;
+    for (CVI_U32 i = 0; i < sns_cnt; i++) {
+        const APP_PARAM_SNS_CFG_T *pstSnsCfg = &vi_cfg->astSensorCfg[i];
+        const APP_PARAM_CHN_CFG_T *pstChnCfg = &vi_cfg->astChnInfo[i];
+        VI_PIPE ViPipe = pstChnCfg->s32ChnId;
         CVI_VI_GetDevAttr(ViPipe, &pstDevAttr);
         s32Ret = CVI_BIN_SetBinName(pstDevAttr.stWDRAttr.enWDRMode, PQ_BIN_SDR);
         if (s32Ret != CVI_SUCCESS) {
@@ -549,7 +615,20 @@ int app_ipcam_Vi_Isp_Start(void)
             return s32Ret;
         }
 
-        s32Ret = app_ipcam_Vi_framerate_Set(ViPipe, pstSnsCfg->s32Framerate);
+        isp_runtime_t *rt = &g_rt.isp[i];
+        pthread_mutex_lock(&rt->sync_lock);
+        pthread_mutex_lock(&g_thermal_lock);
+        CVI_S32 initial_fps = (g_thermal_req_valid && g_thermal_req_fps > 0)
+                                  ? (CVI_S32)g_thermal_req_fps
+                                  : pstSnsCfg->s32Framerate;
+        s32Ret = app_ipcam_Vi_framerate_Set(ViPipe, initial_fps);
+        if (s32Ret == CVI_SUCCESS && rt->w_state != ISP_W_EXITED) {
+            g_thermal_pipe_id[i]    = ViPipe;
+            g_thermal_cfg_fps[i]    = (CVI_FLOAT)pstSnsCfg->s32Framerate;
+            g_thermal_isp_active[i] = true;
+        }
+        pthread_mutex_unlock(&g_thermal_lock);
+        pthread_mutex_unlock(&rt->sync_lock);
         if (s32Ret != CVI_SUCCESS) {
             APP_PROF_LOG_PRINT(LEVEL_ERROR, "app_ipcam_Vi_framerate_Set failed with %#x!\n", s32Ret);
             return s32Ret;
@@ -562,17 +641,6 @@ int app_ipcam_Vi_Isp_Start(void)
         return s32Ret;
     }
 
-#if 0
-    bAfFilterEnable = g_pstViCtx->astIspCfg[0].bAfFliter;
-    if (bAfFilterEnable) {
-        s32Ret = app_ipcam_Isp_AfFilter_Start();
-        if(s32Ret != CVI_SUCCESS) {
-            APP_PROF_LOG_PRINT(LEVEL_ERROR, "app_ipcam_Isp_AfFilter_Start failed with %#x\n", s32Ret);
-            return s32Ret;
-        }
-    }
-#endif
-
     #ifdef SUPPORT_ISP_PQTOOL
     app_ipcam_Ispd_Load();
     #ifndef ARCH_CV183X
@@ -583,40 +651,152 @@ int app_ipcam_Vi_Isp_Start(void)
     return CVI_SUCCESS;
 }
 
-
-int app_ipcam_Vi_Isp_Stop(void)
+int video_isp_stop_locked(void)
 {
-    CVI_S32 s32Ret;
-    VI_PIPE ViPipe;
-    APP_PARAM_VI_CTX_S *g_pstViCtx = app_ipcam_Vi_Param_Get();
+    int first_err = CVI_SUCCESS;
 
-    for (CVI_U32 i = 0; i < g_pstViCtx->u32WorkSnsCnt; i++) {
-        APP_PARAM_CHN_CFG_T *pstChnCfg = &g_pstViCtx->astChnInfo[i];
-        ViPipe = pstChnCfg->s32ChnId;
+    pthread_once(&g_isp_sync_once, isp_sync_once_init);
 
-        #ifdef SUPPORT_ISP_PQTOOL
-        app_ipcam_Ispd_Unload();
-        #ifndef ARCH_CV183X
-        app_ipcam_RawDump_Unload();
-        #endif
-        #endif
+    #ifdef SUPPORT_ISP_PQTOOL
+    app_ipcam_Ispd_Unload();
+    #ifndef ARCH_CV183X
+    app_ipcam_RawDump_Unload();
+    #endif
+    #endif
 
-        if (g_IspPid[ViPipe]) {
-            s32Ret = CVI_ISP_Exit(ViPipe);
-            if (s32Ret != CVI_SUCCESS) {
-                 APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_ISP_Exit fail with %#x!\n", s32Ret);
-                return CVI_FAILURE;
+    for (CVI_U32 i = 0; i < VI_MAX_DEV_NUM; i++) {
+        isp_runtime_t *rt = &g_rt.isp[i];
+
+        pthread_mutex_lock(&g_thermal_lock);
+        g_thermal_isp_active[i] = false;
+        g_thermal_cfg_fps[i] = 0.0f;
+        pthread_mutex_unlock(&g_thermal_lock);
+
+        if (rt->thread_joinable) {
+            pthread_mutex_lock(&rt->sync_lock);
+            rt->stop_req = true;
+            while (rt->w_state == ISP_W_STARTING) {
+                pthread_cond_wait(&rt->sync_cond, &rt->sync_lock);
             }
-            pthread_join(g_IspPid[ViPipe], NULL);
-            g_IspPid[ViPipe] = 0;
-            // SAMPLE_COMM_ISP_Sensor_UnRegiter_callback(ViPipe);
-            // SAMPLE_COMM_ISP_Aelib_UnCallback(ViPipe);
-            // SAMPLE_COMM_ISP_Awblib_UnCallback(ViPipe);
-            // #if ENABLE_AF_LIB
-            // SAMPLE_COMM_ISP_Aflib_UnCallback(ViPipe);
-            // #endif
+            pthread_mutex_unlock(&rt->sync_lock);
+        }
+
+        if ((rt->isp_inited || rt->mem_inited) && rt->exit_state == ISP_EXIT_NONE) {
+            CVI_S32 rc = CVI_ISP_Exit(rt->vi_pipe);
+            if (rc == CVI_SUCCESS) {
+                rt->exit_state = ISP_EXIT_DONE;
+                rt->isp_inited = false;
+                rt->mem_inited = false;
+            } else {
+                rt->exit_state = ISP_EXIT_UNCERTAIN;
+                APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_ISP_Exit(%d) fail with %#x!\n", rt->vi_pipe, rc);
+                if (first_err == CVI_SUCCESS) {
+                    first_err = rc;
+                }
+            }
+        }
+
+        if (rt->thread_joinable) {
+            if (rt->exit_state == ISP_EXIT_UNCERTAIN) {
+                pthread_mutex_lock(&rt->sync_lock);
+                isp_w_state_t cur_w = rt->w_state;
+                pthread_mutex_unlock(&rt->sync_lock);
+                if (cur_w == ISP_W_EXITED) {
+                    int jrc = pthread_join(rt->tid, NULL);
+                    if (jrc == 0) {
+                        rt->thread_joinable = false;
+                    }
+                }
+                if (first_err == CVI_SUCCESS) {
+                    first_err = -EIO;
+                }
+            } else {
+                int jrc = pthread_join(rt->tid, NULL);
+                if (jrc == 0) {
+                    rt->thread_joinable = false;
+                } else if (first_err == CVI_SUCCESS) {
+                    first_err = (jrc > 0) ? -jrc : jrc;
+                }
+            }
+        } else if (rt->exit_state == ISP_EXIT_UNCERTAIN && first_err == CVI_SUCCESS) {
+            first_err = -EIO;
+        }
+
+        if (isp_worker_is_empty(i)) {
+            rt->exit_state = ISP_EXIT_NONE;
         }
     }
 
-    return CVI_SUCCESS;
+    return first_err;
+}
+
+int app_ipcam_Vi_Isp_Init(void)
+{
+    if (tls_in_video_cb) {
+        return -EDEADLK;
+    }
+    pthread_mutex_lock(&g_rt_lock);
+    int auth = video_legacy_authorize_locked(VIDEO_LEGACY_VI_ISP_INIT);
+    if (auth != 0) {
+        pthread_mutex_unlock(&g_rt_lock);
+        return auth;
+    }
+    pthread_mutex_lock(&g_cfg_lock);
+    g_rt.snap.vi = *app_ipcam_Vi_Param_Get();
+    pthread_mutex_unlock(&g_cfg_lock);
+    int ret = video_isp_init_locked();
+    video_legacy_finish_locked(ret);
+    pthread_mutex_unlock(&g_rt_lock);
+    return ret;
+}
+
+int app_ipcam_Vi_Isp_DeInit(void)
+{
+    if (tls_in_video_cb) {
+        return -EDEADLK;
+    }
+    pthread_mutex_lock(&g_rt_lock);
+    int auth = video_legacy_authorize_locked(VIDEO_LEGACY_VI_ISP_DEINIT);
+    if (auth != 0) {
+        pthread_mutex_unlock(&g_rt_lock);
+        return auth;
+    }
+    int ret = video_vi_isp_unregister_all_locked();
+    video_legacy_finish_locked(ret);
+    pthread_mutex_unlock(&g_rt_lock);
+    return ret;
+}
+
+int app_ipcam_Vi_Isp_Start(void)
+{
+    if (tls_in_video_cb) {
+        return -EDEADLK;
+    }
+    pthread_mutex_lock(&g_rt_lock);
+    int auth = video_legacy_authorize_locked(VIDEO_LEGACY_VI_ISP_START);
+    if (auth != 0) {
+        pthread_mutex_unlock(&g_rt_lock);
+        return auth;
+    }
+    int ret = video_isp_start_locked();
+    video_legacy_finish_locked(ret);
+    pthread_mutex_unlock(&g_rt_lock);
+    return ret;
+}
+
+int app_ipcam_Vi_Isp_Stop(void)
+{
+    if (tls_in_video_cb) {
+        return -EDEADLK;
+    }
+    pthread_mutex_lock(&g_rt_lock);
+    int auth = video_legacy_authorize_locked(VIDEO_LEGACY_VI_ISP_STOP);
+    if (auth != 0) {
+        pthread_mutex_unlock(&g_rt_lock);
+        return auth;
+    }
+    int ret = video_isp_stop_locked();
+    video_legacy_finish_locked(ret);
+    pthread_mutex_unlock(&g_rt_lock);
+    return ret;
 }
