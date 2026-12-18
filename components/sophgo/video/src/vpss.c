@@ -17,6 +17,7 @@
  **************************************************************************/
 static APP_PARAM_VPSS_CFG_T g_stVpssCfg;
 static APP_PARAM_VPSS_CFG_T *g_pstVpssCfg = &g_stVpssCfg;
+static CVI_BOOL g_abVpssDestroyPending[CVI_MAX_VPSS_GRP];
 
 /**************************************************************************
  *                 E X T E R N A L    R E F E R E N C E S                 *
@@ -35,48 +36,67 @@ static int app_ipcam_Vpss_Destroy(VPSS_GRP VpssGrp)
 {
     CVI_S32 s32Ret = CVI_SUCCESS;
     CVI_S32 s32FirstErr = CVI_SUCCESS;
+    CVI_BOOL bChnRemaining = CVI_FALSE;
 
     APP_VPSS_GRP_CFG_T *pstVpssGrpCfg = &g_pstVpssCfg->astVpssGrpCfg[VpssGrp];
     if (!pstVpssGrpCfg->bCreate) {
+        if (VpssGrp >= 0 && VpssGrp < CVI_MAX_VPSS_GRP) {
+            g_abVpssDestroyPending[VpssGrp] = CVI_FALSE;
+        }
         APP_PROF_LOG_PRINT(LEVEL_WARN, "VpssGrp(%d) not create yet!\n", VpssGrp);
         return CVI_SUCCESS;
     }
 
-    /* Run every step even if an earlier one fails: CVI_VPSS_DestroyGrp is what
-     * returns the group to the driver, and skipping it leaves the group
-     * occupied for every later process until reboot. */
+    /* Disable enabled channels first and clear each flag on success. */
     for (VPSS_CHN VpssChn = 0; VpssChn < VPSS_MAX_PHY_CHN_NUM; VpssChn++) {
         if (pstVpssGrpCfg->abChnCreate[VpssChn]) {
             s32Ret = CVI_VPSS_DisableChn(VpssGrp, VpssChn);
             if (s32Ret != CVI_SUCCESS) {
                 APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VPSS_DisableChn(grp:%d chn:%d) failed with %#x!\n", VpssGrp, VpssChn, s32Ret);
                 if (s32FirstErr == CVI_SUCCESS) s32FirstErr = s32Ret;
+                bChnRemaining = CVI_TRUE;
+            } else {
+                pstVpssGrpCfg->abChnCreate[VpssChn] = CVI_FALSE;
             }
         }
     }
 
+    /* Always attempt StopGrp even if DisableChn failed, and clear bStarted on success. */
     if (pstVpssGrpCfg->bStarted) {
         s32Ret = CVI_VPSS_StopGrp(VpssGrp);
         if (s32Ret != CVI_SUCCESS) {
             APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VPSS_StopGrp(grp:%d) failed with %#x!\n", VpssGrp, s32Ret);
             if (s32FirstErr == CVI_SUCCESS) s32FirstErr = s32Ret;
+        } else {
+            pstVpssGrpCfg->bStarted = CVI_FALSE;
         }
+    }
+
+    /* Never destroy a group while channels remain enabled or the group is still
+     * started: doing so triggers kernel Oops in vpss_event_handler / _clean_chn_vb_jobs. */
+    if (bChnRemaining || pstVpssGrpCfg->bStarted) {
+        if (VpssGrp >= 0 && VpssGrp < CVI_MAX_VPSS_GRP) {
+            g_abVpssDestroyPending[VpssGrp] = CVI_TRUE;
+        }
+        return s32FirstErr;
     }
 
     s32Ret = CVI_VPSS_DestroyGrp(VpssGrp);
     if (s32Ret != CVI_SUCCESS) {
-        /* Keep the flags so a later DeInit retries the destroy. */
+        /* Keep bCreate so a later DeInit/Create retries the destroy. */
+        if (VpssGrp >= 0 && VpssGrp < CVI_MAX_VPSS_GRP) {
+            g_abVpssDestroyPending[VpssGrp] = CVI_TRUE;
+        }
         APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VPSS_DestroyGrp(grp:%d) failed with %#x!\n", VpssGrp, s32Ret);
-        return s32FirstErr != CVI_SUCCESS ? s32FirstErr : s32Ret;
+        return s32Ret;
     }
 
-    for (VPSS_CHN VpssChn = 0; VpssChn < VPSS_MAX_PHY_CHN_NUM; VpssChn++) {
-        pstVpssGrpCfg->abChnCreate[VpssChn] = CVI_FALSE;
-    }
-    pstVpssGrpCfg->bStarted = CVI_FALSE;
     pstVpssGrpCfg->bCreate = CVI_FALSE;
+    if (VpssGrp >= 0 && VpssGrp < CVI_MAX_VPSS_GRP) {
+        g_abVpssDestroyPending[VpssGrp] = CVI_FALSE;
+    }
 
-    return s32FirstErr;
+    return CVI_SUCCESS;
 }
 
 static int app_ipcam_Vpss_Create(VPSS_GRP VpssGrp)
@@ -92,12 +112,19 @@ static int app_ipcam_Vpss_Create(VPSS_GRP VpssGrp)
     }
 
     if (pstVpssGrpCfg->bCreate) {
-        if (pstVpssGrpCfg->bStarted) {
+        CVI_BOOL bPending = (VpssGrp >= 0 && VpssGrp < CVI_MAX_VPSS_GRP) ? g_abVpssDestroyPending[VpssGrp] : CVI_FALSE;
+        CVI_BOOL bReady = pstVpssGrpCfg->bStarted && !bPending;
+        for (VPSS_CHN VpssChn = 0; bReady && VpssChn < VPSS_MAX_PHY_CHN_NUM; VpssChn++) {
+            if (pstVpssGrpCfg->abChnEnable[VpssChn] && !pstVpssGrpCfg->abChnCreate[VpssChn]) {
+                bReady = CVI_FALSE;
+            }
+        }
+        if (bReady) {
             APP_PROF_LOG_PRINT(LEVEL_WARN, "VpssGrp(%d) have been created!\n", VpssGrp);
             return CVI_SUCCESS;
         }
-        /* Left over from a start whose DestroyGrp failed: it was never
-         * configured, so do not report it as ready. */
+        /* Left over from a failed start or partial teardown: retry destroy
+         * instead of reporting a stopped/partially torn-down group as ready. */
         if ((s32Ret = app_ipcam_Vpss_Destroy(VpssGrp)) != CVI_SUCCESS) {
             return s32Ret;
         }
