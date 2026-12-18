@@ -419,6 +419,7 @@ int app_ipcam_Vi_Isp_Init(void)
 int app_ipcam_Vi_Isp_DeInit(void)
 {
     CVI_S32 s32Ret;
+    CVI_S32 s32FirstErr = CVI_SUCCESS;
     VI_PIPE              ViPipe;
     ALG_LIB_S            ae_lib;
     ALG_LIB_S            awb_lib;
@@ -434,7 +435,8 @@ int app_ipcam_Vi_Isp_DeInit(void)
         pfnSnsObj = app_ipcam_SnsObj_Get(pstSnsCfg->enSnsType);
         if (pfnSnsObj == CVI_NULL) {
             APP_PROF_LOG_PRINT(LEVEL_ERROR,"sensor obj(%d) is null\n", ViPipe);
-            return CVI_FAILURE;
+            if (s32FirstErr == CVI_SUCCESS) s32FirstErr = CVI_FAILURE;
+            continue;
         }
 
         ae_lib.s32Id = ViPipe;
@@ -443,17 +445,26 @@ int app_ipcam_Vi_Isp_DeInit(void)
         strcpy(ae_lib.acLibName, CVI_AE_LIB_NAME);//, sizeof(CVI_AE_LIB_NAME));
         strcpy(awb_lib.acLibName, CVI_AWB_LIB_NAME);//, sizeof(CVI_AWB_LIB_NAME));
 
+        /* Unregister AE/AWB even if the sensor callback unregister fails. */
         s32Ret = pfnSnsObj->pfnUnRegisterCallback(ViPipe, &ae_lib, &awb_lib);
-        APP_IPCAM_CHECK_RET(s32Ret, "pfnUnRegisterCallback(%d) fail\n", ViPipe);
+        if (s32Ret != CVI_SUCCESS) {
+            APP_PROF_LOG_PRINT(LEVEL_ERROR, "pfnUnRegisterCallback(%d) failed with %#x\n", ViPipe, s32Ret);
+            if (s32FirstErr == CVI_SUCCESS) s32FirstErr = s32Ret;
+        }
 
         s32Ret = CVI_AE_UnRegister(ViPipe, &ae_lib);
-        APP_IPCAM_CHECK_RET(s32Ret, "CVI_AE_UnRegister(%d) fail\n", ViPipe);
+        if (s32Ret != CVI_SUCCESS) {
+            APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_AE_UnRegister(%d) failed with %#x\n", ViPipe, s32Ret);
+            if (s32FirstErr == CVI_SUCCESS) s32FirstErr = s32Ret;
+        }
 
         s32Ret = CVI_AWB_UnRegister(ViPipe, &awb_lib);
-        APP_IPCAM_CHECK_RET(s32Ret, "CVI_AWB_UnRegister(%d) fail\n", ViPipe);
-
+        if (s32Ret != CVI_SUCCESS) {
+            APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_AWB_UnRegister(%d) failed with %#x\n", ViPipe, s32Ret);
+            if (s32FirstErr == CVI_SUCCESS) s32FirstErr = s32Ret;
+        }
     }
-    return CVI_SUCCESS;
+    return s32FirstErr;
 
 }
 
