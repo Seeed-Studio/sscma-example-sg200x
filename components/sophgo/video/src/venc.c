@@ -1445,11 +1445,11 @@ int video_venc_teardown_locked(APP_VENC_CHN_E VencIdx)
 
 int app_ipcam_Venc_Init(APP_VENC_CHN_E VencIdx)
 {
-    if (tls_in_video_cb) return -EDEADLK;
-    pthread_mutex_lock(&g_rt_lock);
+    int lrc = video_rt_lock_enter();
+    if (lrc != 0) return lrc;
     int auth = video_legacy_authorize_locked(VIDEO_LEGACY_VENC_INIT);
     if (auth != 0) {
-        pthread_mutex_unlock(&g_rt_lock);
+        video_rt_lock_leave();
         return auth;
     }
     pthread_mutex_lock(&g_cfg_lock);
@@ -1459,36 +1459,36 @@ int app_ipcam_Venc_Init(APP_VENC_CHN_E VencIdx)
     int ret = video_venc_init_locked(VencIdx);
     if (ret != CVI_SUCCESS) video_venc_teardown_locked(VencIdx);
     video_legacy_finish_locked(ret);
-    pthread_mutex_unlock(&g_rt_lock);
+    video_rt_lock_leave();
     return ret;
 }
 
 int app_ipcam_Venc_Start(APP_VENC_CHN_E VencIdx)
 {
-    if (tls_in_video_cb) return -EDEADLK;
-    pthread_mutex_lock(&g_rt_lock);
+    int lrc = video_rt_lock_enter();
+    if (lrc != 0) return lrc;
     int auth = video_legacy_authorize_locked(VIDEO_LEGACY_VENC_START);
     if (auth != 0) {
-        pthread_mutex_unlock(&g_rt_lock);
+        video_rt_lock_leave();
         return auth;
     }
     int ret = video_venc_start_locked(VencIdx);
     video_legacy_finish_locked(ret);
-    pthread_mutex_unlock(&g_rt_lock);
+    video_rt_lock_leave();
     return ret;
 }
 
 int app_ipcam_Venc_Stop(APP_VENC_CHN_E VencIdx)
 {
-    if (tls_in_video_cb) return -EDEADLK;
-    pthread_mutex_lock(&g_rt_lock);
+    int lrc = video_rt_lock_enter();
+    if (lrc != 0) return lrc;
     int auth = video_legacy_authorize_locked(VIDEO_LEGACY_VENC_STOP);
     if (auth != 0) {
-        pthread_mutex_unlock(&g_rt_lock);
+        video_rt_lock_leave();
         return auth;
     }
     int ret = video_venc_teardown_locked(VencIdx);
     video_legacy_finish_locked(ret);
-    pthread_mutex_unlock(&g_rt_lock);
+    video_rt_lock_leave();
     return ret;
 }

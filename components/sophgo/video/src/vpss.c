@@ -306,30 +306,30 @@ int video_vpss_init_locked(void)
 
 int app_ipcam_Vpss_DeInit(void)
 {
-    if (tls_in_video_cb) {
-        return -EDEADLK;
+    int lrc = video_rt_lock_enter();
+    if (lrc != 0) {
+        return lrc;
     }
-    pthread_mutex_lock(&g_rt_lock);
     int auth = video_legacy_authorize_locked(VIDEO_LEGACY_VPSS_DEINIT);
     if (auth != 0) {
-        pthread_mutex_unlock(&g_rt_lock);
+        video_rt_lock_leave();
         return auth;
     }
     int ret = video_vpss_teardown_locked();
     video_legacy_finish_locked(ret);
-    pthread_mutex_unlock(&g_rt_lock);
+    video_rt_lock_leave();
     return ret;
 }
 
 int app_ipcam_Vpss_Init(void)
 {
-    if (tls_in_video_cb) {
-        return -EDEADLK;
+    int lrc = video_rt_lock_enter();
+    if (lrc != 0) {
+        return lrc;
     }
-    pthread_mutex_lock(&g_rt_lock);
     int auth = video_legacy_authorize_locked(VIDEO_LEGACY_VPSS_INIT);
     if (auth != 0) {
-        pthread_mutex_unlock(&g_rt_lock);
+        video_rt_lock_leave();
         return auth;
     }
     pthread_mutex_lock(&g_cfg_lock);
@@ -342,7 +342,7 @@ int app_ipcam_Vpss_Init(void)
         video_vpss_teardown_locked();
     }
     video_legacy_finish_locked(ret);
-    pthread_mutex_unlock(&g_rt_lock);
+    video_rt_lock_leave();
     return ret;
 }
 

@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -128,6 +129,9 @@ extern pthread_mutex_t g_rt_lock;
 extern pthread_mutex_t g_cfg_lock;
 extern __thread bool tls_in_video_cb;
 extern video_runtime_t g_rt;
+
+int video_rt_lock_enter(void);
+void video_rt_lock_leave(void);
 
 int video_param_set_venc_type_on(APP_PARAM_VENC_CTX_S *venc, int ch, PAYLOAD_TYPE_E enType, APP_RES_MODE_E res_mode);
 int video_param_load_locked(void);

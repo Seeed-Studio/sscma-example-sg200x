@@ -4,7 +4,29 @@
 pthread_mutex_t g_rt_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t g_cfg_lock = PTHREAD_MUTEX_INITIALIZER;
 __thread bool tls_in_video_cb = false;
+static __thread volatile sig_atomic_t tls_rt_lock_busy = 0;
 video_runtime_t g_rt = { 0 };
+
+int video_rt_lock_enter(void) {
+    if (tls_in_video_cb || tls_rt_lock_busy != 0) {
+        return -EDEADLK;
+    }
+    tls_rt_lock_busy = 1;
+    atomic_signal_fence(memory_order_acq_rel);
+    int rc = pthread_mutex_lock(&g_rt_lock);
+    if (rc != 0) {
+        atomic_signal_fence(memory_order_acq_rel);
+        tls_rt_lock_busy = 0;
+        return (rc > 0) ? -rc : rc;
+    }
+    return 0;
+}
+
+void video_rt_lock_leave(void) {
+    pthread_mutex_unlock(&g_rt_lock);
+    atomic_signal_fence(memory_order_acq_rel);
+    tls_rt_lock_busy = 0;
+}
 
 static bool video_mirror = false;
 static bool video_flip   = false;
@@ -317,10 +339,10 @@ static int deinitVideo_locked(void) {
 }
 
 int initVideo(void) {
-    if (tls_in_video_cb) return -EDEADLK;
-    pthread_mutex_lock(&g_rt_lock);
+    int lrc = video_rt_lock_enter();
+    if (lrc != 0) return lrc;
     if (g_rt.state != VIDEO_STATE_EMPTY) {
-        pthread_mutex_unlock(&g_rt_lock);
+        video_rt_lock_leave();
         return -EBUSY;
     }
     int rc = video_param_load_locked();
@@ -330,32 +352,32 @@ int initVideo(void) {
         video_flip   = false;
         pthread_mutex_unlock(&g_cfg_lock);
     }
-    pthread_mutex_unlock(&g_rt_lock);
+    video_rt_lock_leave();
     return rc;
 }
 
 int deinitVideo(void) {
-    if (tls_in_video_cb) return -EDEADLK;
-    pthread_mutex_lock(&g_rt_lock);
+    int lrc = video_rt_lock_enter();
+    if (lrc != 0) return lrc;
     if (g_rt.state == VIDEO_STATE_EMPTY) {
-        pthread_mutex_unlock(&g_rt_lock);
+        video_rt_lock_leave();
         return 0;
     }
     int rc = deinitVideo_locked();
-    pthread_mutex_unlock(&g_rt_lock);
+    video_rt_lock_leave();
     return rc;
 }
 
 int startVideo() {
-    if (tls_in_video_cb) return -EDEADLK;
-    pthread_mutex_lock(&g_rt_lock);
+    int lrc = video_rt_lock_enter();
+    if (lrc != 0) return lrc;
     if (g_rt.state == VIDEO_STATE_RUNNING) {
         int rc = video_venc_any_worker_exited_early() ? -EIO : 0;
-        pthread_mutex_unlock(&g_rt_lock);
+        video_rt_lock_leave();
         return rc;
     }
     if (g_rt.state != VIDEO_STATE_EMPTY) {
-        pthread_mutex_unlock(&g_rt_lock);
+        video_rt_lock_leave();
         return -EBUSY;
     }
     pthread_mutex_lock(&g_cfg_lock);
@@ -374,11 +396,11 @@ int startVideo() {
     if (ret == 0) ret = video_venc_start_locked(APP_VENC_ALL);
     if (ret != 0) {
         deinitVideo_locked();
-        pthread_mutex_unlock(&g_rt_lock);
+        video_rt_lock_leave();
         return ret;
     }
     g_rt.state = VIDEO_STATE_RUNNING;
-    pthread_mutex_unlock(&g_rt_lock);
+    video_rt_lock_leave();
     return 0;
 }
 
@@ -388,9 +410,10 @@ int setupVideo(video_ch_index_t ch, const video_ch_param_t* param) {
         APP_PROF_LOG_PRINT(LEVEL_ERROR, "invalid setupVideo args ch(%d)\n", ch);
         return -EINVAL;
     }
-    pthread_mutex_lock(&g_rt_lock);
+    int lrc = video_rt_lock_enter();
+    if (lrc != 0) return lrc;
     if (g_rt.state != VIDEO_STATE_EMPTY) {
-        pthread_mutex_unlock(&g_rt_lock);
+        video_rt_lock_leave();
         return -EBUSY;
     }
     APP_RES_MODE_E res_mode = app_ipcam_Param_GetResMode();
@@ -411,7 +434,7 @@ int setupVideo(video_ch_index_t ch, const video_ch_param_t* param) {
         rc = -EINVAL;
     }
     pthread_mutex_unlock(&g_cfg_lock);
-    pthread_mutex_unlock(&g_rt_lock);
+    video_rt_lock_leave();
     return rc;
 }
 
@@ -434,29 +457,29 @@ int getVideoSnsMaxRes(uint32_t* w, uint32_t* h, uint8_t* fps) {
 }
 
 int setVideoMirror(bool mirror) {
-    if (tls_in_video_cb) return -EDEADLK;
-    pthread_mutex_lock(&g_rt_lock);
+    int lrc = video_rt_lock_enter();
+    if (lrc != 0) return lrc;
     if (g_rt.state != VIDEO_STATE_EMPTY) {
-        pthread_mutex_unlock(&g_rt_lock);
+        video_rt_lock_leave();
         return -EBUSY;
     }
     pthread_mutex_lock(&g_cfg_lock);
     video_mirror = mirror;
     pthread_mutex_unlock(&g_cfg_lock);
-    pthread_mutex_unlock(&g_rt_lock);
+    video_rt_lock_leave();
     return 0;
 }
 int setVideoFlip(bool flip) {
-    if (tls_in_video_cb) return -EDEADLK;
-    pthread_mutex_lock(&g_rt_lock);
+    int lrc = video_rt_lock_enter();
+    if (lrc != 0) return lrc;
     if (g_rt.state != VIDEO_STATE_EMPTY) {
-        pthread_mutex_unlock(&g_rt_lock);
+        video_rt_lock_leave();
         return -EBUSY;
     }
     pthread_mutex_lock(&g_cfg_lock);
     video_flip = flip;
     pthread_mutex_unlock(&g_cfg_lock);
-    pthread_mutex_unlock(&g_rt_lock);
+    video_rt_lock_leave();
     return 0;
 }
 int getVideoMirror() {

@@ -333,16 +333,16 @@ int video_param_set_venc_type_on(APP_PARAM_VENC_CTX_S* venc, int ch, PAYLOAD_TYP
 }
 
 int app_ipcam_Param_setVencChnType(int ch, PAYLOAD_TYPE_E enType) {
-    if (tls_in_video_cb) return -EDEADLK;
-    pthread_mutex_lock(&g_rt_lock);
+    int lrc = video_rt_lock_enter();
+    if (lrc != 0) return lrc;
     if (g_rt.state != VIDEO_STATE_EMPTY) {
-        pthread_mutex_unlock(&g_rt_lock);
+        video_rt_lock_leave();
         return -EPERM;
     }
     pthread_mutex_lock(&g_cfg_lock);
     int ret = video_param_set_venc_type_on(app_ipcam_Venc_Param_Get(), ch, enType, s_resMode);
     pthread_mutex_unlock(&g_cfg_lock);
-    pthread_mutex_unlock(&g_rt_lock);
+    video_rt_lock_leave();
     return ret;
 }
 
@@ -378,16 +378,16 @@ static int sns_max_res_lookup(SENSOR_TYPE_E sns_type, uint16_t* w, uint16_t* h, 
 }
 
 int app_ipcam_Param_SetResMode(APP_RES_MODE_E mode) {
-    if (tls_in_video_cb) return -EDEADLK;
-    pthread_mutex_lock(&g_rt_lock);
+    int lrc = video_rt_lock_enter();
+    if (lrc != 0) return lrc;
     if (g_rt.state != VIDEO_STATE_EMPTY) {
-        pthread_mutex_unlock(&g_rt_lock);
+        video_rt_lock_leave();
         return -EBUSY;
     }
     pthread_mutex_lock(&g_cfg_lock);
     s_resMode = mode;
     pthread_mutex_unlock(&g_cfg_lock);
-    pthread_mutex_unlock(&g_rt_lock);
+    video_rt_lock_leave();
     return CVI_SUCCESS;
 }
 
@@ -599,9 +599,9 @@ int video_param_load_locked(void) {
 }
 
 int app_ipcam_Param_Load(void) {
-    if (tls_in_video_cb) return -EDEADLK;
-    pthread_mutex_lock(&g_rt_lock);
+    int lrc = video_rt_lock_enter();
+    if (lrc != 0) return lrc;
     int ret = video_param_load_locked();
-    pthread_mutex_unlock(&g_rt_lock);
+    video_rt_lock_leave();
     return ret;
 }
