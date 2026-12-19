@@ -338,9 +338,59 @@ static int deinitVideo_locked(void) {
     return first;
 }
 
+static bool video_has_unrecoverable_state_locked(void) {
+    if (g_rt.sys.sys_init_uncertain || g_rt.sys.sys_exit_uncertain ||
+        g_rt.sys.vb_exit_uncertain || g_rt.vi.vi_close_uncertain) {
+        return true;
+    }
+    for (uint32_t i = 0; i < VI_MAX_DEV_NUM; i++) {
+        if (g_rt.isp[i].exit_state == ISP_EXIT_UNCERTAIN ||
+            g_rt.isp[i].thread_join_failed) {
+            return true;
+        }
+    }
+    for (uint32_t g = 0; g < CVI_MAX_VPSS_GRP; g++) {
+        for (VPSS_CHN c = 0; c < VPSS_MAX_PHY_CHN_NUM; c++) {
+            if (g_rt.vpss[g].chn_stage[c] == VPSS_CHN_SBM_UNRECLAIMED) {
+                return true;
+            }
+        }
+    }
+    for (int ch = 0; ch < VENC_CHN_MAX; ch++) {
+        if (g_rt.venc[ch].thread_join_failed ||
+            g_rt.venc[ch].llist_join_failed ||
+            atomic_load(&g_rt.venc[ch].frame_release_uncertain)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int video_reclaim_partial_locked(void) {
+    if (g_rt.state != VIDEO_STATE_PARTIAL) {
+        return 0;
+    }
+    if (!g_rt.teardown_required) {
+        return -EBUSY;
+    }
+    if (video_has_unrecoverable_state_locked()) {
+        return -EIO;
+    }
+    deinitVideo_locked();
+    if (g_rt.state == VIDEO_STATE_EMPTY && !g_rt.teardown_required) {
+        return 0;
+    }
+    return video_has_unrecoverable_state_locked() ? -EIO : -EBUSY;
+}
+
 int initVideo(void) {
     int lrc = video_rt_lock_enter();
     if (lrc != 0) return lrc;
+    int rrc = video_reclaim_partial_locked();
+    if (rrc != 0) {
+        video_rt_lock_leave();
+        return rrc;
+    }
     if (g_rt.state != VIDEO_STATE_EMPTY) {
         video_rt_lock_leave();
         return -EBUSY;
@@ -375,6 +425,11 @@ int startVideo() {
         int rc = video_venc_any_worker_exited_early() ? -EIO : 0;
         video_rt_lock_leave();
         return rc;
+    }
+    int rrc = video_reclaim_partial_locked();
+    if (rrc != 0) {
+        video_rt_lock_leave();
+        return rrc;
     }
     if (g_rt.state != VIDEO_STATE_EMPTY) {
         video_rt_lock_leave();
@@ -412,6 +467,11 @@ int setupVideo(video_ch_index_t ch, const video_ch_param_t* param) {
     }
     int lrc = video_rt_lock_enter();
     if (lrc != 0) return lrc;
+    int rrc = video_reclaim_partial_locked();
+    if (rrc != 0) {
+        video_rt_lock_leave();
+        return rrc;
+    }
     if (g_rt.state != VIDEO_STATE_EMPTY) {
         video_rt_lock_leave();
         return -EBUSY;
@@ -459,6 +519,11 @@ int getVideoSnsMaxRes(uint32_t* w, uint32_t* h, uint8_t* fps) {
 int setVideoMirror(bool mirror) {
     int lrc = video_rt_lock_enter();
     if (lrc != 0) return lrc;
+    int rrc = video_reclaim_partial_locked();
+    if (rrc != 0) {
+        video_rt_lock_leave();
+        return rrc;
+    }
     if (g_rt.state != VIDEO_STATE_EMPTY) {
         video_rt_lock_leave();
         return -EBUSY;
@@ -472,6 +537,11 @@ int setVideoMirror(bool mirror) {
 int setVideoFlip(bool flip) {
     int lrc = video_rt_lock_enter();
     if (lrc != 0) return lrc;
+    int rrc = video_reclaim_partial_locked();
+    if (rrc != 0) {
+        video_rt_lock_leave();
+        return rrc;
+    }
     if (g_rt.state != VIDEO_STATE_EMPTY) {
         video_rt_lock_leave();
         return -EBUSY;
