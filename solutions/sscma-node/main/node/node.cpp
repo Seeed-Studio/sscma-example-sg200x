@@ -216,10 +216,10 @@ Node* NodeFactory::find(const std::string id) {
 void NodeFactory::clear() {
     MA_LOGI(TAG, "clear nodes");
     Guard guard(m_mutex);
-    for (auto node : m_nodes) {
-        destroy(node.first);
+    while (!m_nodes.empty()) {
+        std::string id = m_nodes.begin()->first;
+        destroy(id);
     }
-    m_nodes.clear();
 }
 
 void NodeFactory::registerNode(const std::string type, CreateNode create, bool singleton) {

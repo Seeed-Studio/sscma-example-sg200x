@@ -1,4 +1,4 @@
-#include "app_ipcam_paramparse.h"
+#include "video_internal.h"
 
 /**************************************************************************
  *                              M A C R O S                               *
@@ -17,7 +17,6 @@
  **************************************************************************/
 static APP_PARAM_VPSS_CFG_T g_stVpssCfg;
 static APP_PARAM_VPSS_CFG_T *g_pstVpssCfg = &g_stVpssCfg;
-static CVI_BOOL g_abVpssDestroyPending[CVI_MAX_VPSS_GRP];
 
 /**************************************************************************
  *                 E X T E R N A L    R E F E R E N C E S                 *
@@ -32,102 +31,132 @@ APP_PARAM_VPSS_CFG_T *app_ipcam_Vpss_Param_Get(void)
     return g_pstVpssCfg;
 }
 
-static int app_ipcam_Vpss_Destroy(VPSS_GRP VpssGrp)
+bool video_vpss_grp_is_empty(uint32_t grp)
 {
+    if (grp >= CVI_MAX_VPSS_GRP) {
+        return true;
+    }
+    const vpss_grp_runtime_t *rt = &g_rt.vpss[grp];
+    if (rt->stage != VPSS_GRP_EMPTY || rt->ever_started) {
+        return false;
+    }
+    for (VPSS_CHN c = 0; c < VPSS_MAX_PHY_CHN_NUM; c++) {
+        if (rt->chn_stage[c] != VPSS_CHN_EMPTY || rt->buf_wrap_enabled[c]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool video_vpss_is_empty(void)
+{
+    for (uint32_t g = 0; g < CVI_MAX_VPSS_GRP; g++) {
+        if (!video_vpss_grp_is_empty(g)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int vpss_teardown_grp_locked(VPSS_GRP VpssGrp)
+{
+    if (VpssGrp < 0 || VpssGrp >= CVI_MAX_VPSS_GRP) {
+        return -EINVAL;
+    }
+    const APP_VPSS_GRP_CFG_T *cfg = &g_rt.snap.vpss.astVpssGrpCfg[VpssGrp];
+    vpss_grp_runtime_t *rt = &g_rt.vpss[VpssGrp];
+    VPSS_GRP hw_grp = cfg->VpssGrp;
     CVI_S32 s32Ret = CVI_SUCCESS;
-    CVI_S32 s32FirstErr = CVI_SUCCESS;
-    CVI_BOOL bChnRemaining = CVI_FALSE;
-
-    APP_VPSS_GRP_CFG_T *pstVpssGrpCfg = &g_pstVpssCfg->astVpssGrpCfg[VpssGrp];
-    if (!pstVpssGrpCfg->bCreate) {
-        if (VpssGrp >= 0 && VpssGrp < CVI_MAX_VPSS_GRP) {
-            g_abVpssDestroyPending[VpssGrp] = CVI_FALSE;
-        }
-        APP_PROF_LOG_PRINT(LEVEL_WARN, "VpssGrp(%d) not create yet!\n", VpssGrp);
-        return CVI_SUCCESS;
+    if (video_venc_blocks_vpss_grp(hw_grp)) {
+        APP_PROF_LOG_PRINT(LEVEL_ERROR, "VPSS grp(%d) teardown blocked by active VENC\n", hw_grp);
+        return -EBUSY;
     }
 
-    /* Disable enabled channels first and clear each flag on success. */
-    for (VPSS_CHN VpssChn = 0; VpssChn < VPSS_MAX_PHY_CHN_NUM; VpssChn++) {
-        if (pstVpssGrpCfg->abChnCreate[VpssChn]) {
-            s32Ret = CVI_VPSS_DisableChn(VpssGrp, VpssChn);
-            if (s32Ret != CVI_SUCCESS) {
-                APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VPSS_DisableChn(grp:%d chn:%d) failed with %#x!\n", VpssGrp, VpssChn, s32Ret);
-                if (s32FirstErr == CVI_SUCCESS) s32FirstErr = s32Ret;
-                bChnRemaining = CVI_TRUE;
-            } else {
-                pstVpssGrpCfg->abChnCreate[VpssChn] = CVI_FALSE;
-            }
-        }
-    }
-
-    /* Always attempt StopGrp even if DisableChn failed, and clear bStarted on success. */
-    if (pstVpssGrpCfg->bStarted) {
-        s32Ret = CVI_VPSS_StopGrp(VpssGrp);
+    if (rt->stage == VPSS_GRP_BOUND) {
+        s32Ret = CVI_SYS_UnBind((MMF_CHN_S *)&cfg->astChn[0], (MMF_CHN_S *)&cfg->astChn[1]);
         if (s32Ret != CVI_SUCCESS) {
-            APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VPSS_StopGrp(grp:%d) failed with %#x!\n", VpssGrp, s32Ret);
-            if (s32FirstErr == CVI_SUCCESS) s32FirstErr = s32Ret;
-        } else {
-            pstVpssGrpCfg->bStarted = CVI_FALSE;
+            APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_SYS_UnBind grp(%d) failed with %#x\n", hw_grp, s32Ret);
+            return s32Ret;
+        }
+        rt->stage = VPSS_GRP_STARTED;
+    }
+
+    if (rt->stage == VPSS_GRP_STARTED) {
+        s32Ret = CVI_VPSS_StopGrp(hw_grp);
+        if (s32Ret != CVI_SUCCESS) {
+            APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VPSS_StopGrp(%d) failed with %#x!\n", hw_grp, s32Ret);
+            return s32Ret;
+        }
+        rt->stage = VPSS_GRP_STOPPED;
+    }
+
+    for (VPSS_CHN VpssChn = 0; VpssChn < VPSS_MAX_PHY_CHN_NUM; VpssChn++) {
+        if (rt->chn_stage[VpssChn] == VPSS_CHN_VB_ATTACHED) {
+            s32Ret = CVI_VPSS_DetachVbPool(hw_grp, VpssChn);
+            if (s32Ret != CVI_SUCCESS) {
+                APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VPSS_DetachVbPool(%d,%d) failed with %#x!\n",
+                                   hw_grp, VpssChn, s32Ret);
+                return s32Ret;
+            }
+            rt->chn_stage[VpssChn] = VPSS_CHN_ENABLED;
+        }
+        if (rt->chn_stage[VpssChn] == VPSS_CHN_ENABLED ||
+            (rt->chn_stage[VpssChn] == VPSS_CHN_EMPTY && rt->buf_wrap_enabled[VpssChn])) {
+            if (rt->buf_wrap_enabled[VpssChn] && !rt->ever_started) {
+                rt->chn_stage[VpssChn] = VPSS_CHN_SBM_UNRECLAIMED;
+                APP_PROF_LOG_PRINT(LEVEL_ERROR,
+                                   "VPSS grp(%d) chn(%d) online SBM never started; channel unreclaimed\n",
+                                   hw_grp, VpssChn);
+                return -EIO;
+            }
+            s32Ret = CVI_VPSS_DisableChn(hw_grp, VpssChn);
+            if (s32Ret != CVI_SUCCESS) {
+                APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VPSS_DisableChn(%d,%d) failed with %#x!\n",
+                                   hw_grp, VpssChn, s32Ret);
+                return s32Ret;
+            }
+            rt->chn_stage[VpssChn] = VPSS_CHN_EMPTY;
+            rt->buf_wrap_enabled[VpssChn] = false;
+        }
+        if (rt->chn_stage[VpssChn] == VPSS_CHN_SBM_UNRECLAIMED) {
+            return -EIO;
         }
     }
 
-    /* Never destroy a group while channels remain enabled or the group is still
-     * started: doing so triggers kernel Oops in vpss_event_handler / _clean_chn_vb_jobs. */
-    if (bChnRemaining || pstVpssGrpCfg->bStarted) {
-        if (VpssGrp >= 0 && VpssGrp < CVI_MAX_VPSS_GRP) {
-            g_abVpssDestroyPending[VpssGrp] = CVI_TRUE;
+    if (rt->stage >= VPSS_GRP_CREATED) {
+        s32Ret = CVI_VPSS_DestroyGrp(hw_grp);
+        if (s32Ret != CVI_SUCCESS) {
+            APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VPSS_DestroyGrp(%d) failed with %#x!\n", hw_grp, s32Ret);
+            return s32Ret;
         }
-        return s32FirstErr;
-    }
-
-    s32Ret = CVI_VPSS_DestroyGrp(VpssGrp);
-    if (s32Ret != CVI_SUCCESS) {
-        /* Keep bCreate so a later DeInit/Create retries the destroy. */
-        if (VpssGrp >= 0 && VpssGrp < CVI_MAX_VPSS_GRP) {
-            g_abVpssDestroyPending[VpssGrp] = CVI_TRUE;
-        }
-        APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VPSS_DestroyGrp(grp:%d) failed with %#x!\n", VpssGrp, s32Ret);
-        return s32Ret;
-    }
-
-    pstVpssGrpCfg->bCreate = CVI_FALSE;
-    if (VpssGrp >= 0 && VpssGrp < CVI_MAX_VPSS_GRP) {
-        g_abVpssDestroyPending[VpssGrp] = CVI_FALSE;
+        rt->stage = VPSS_GRP_EMPTY;
+        rt->ever_started = false;
     }
 
     return CVI_SUCCESS;
 }
 
-static int app_ipcam_Vpss_Create(VPSS_GRP VpssGrp)
+static int vpss_create_grp_locked(VPSS_GRP VpssGrp)
 {
+    if (VpssGrp < 0 || VpssGrp >= CVI_MAX_VPSS_GRP) {
+        return -EINVAL;
+    }
     CVI_S32 s32Ret = CVI_SUCCESS;
-    APP_PARAM_SYS_CFG_S *pstSysCfg = app_ipcam_Sys_Param_Get();
-    CVI_BOOL bSBMEnable = pstSysCfg->bSBMEnable;
+    CVI_BOOL bSBMEnable = g_rt.snap.sys.bSBMEnable;
+    APP_VPSS_GRP_CFG_T *pstVpssGrpCfg = &g_rt.snap.vpss.astVpssGrpCfg[VpssGrp];
+    vpss_grp_runtime_t *rt = &g_rt.vpss[VpssGrp];
 
-    APP_VPSS_GRP_CFG_T *pstVpssGrpCfg = &g_pstVpssCfg->astVpssGrpCfg[VpssGrp];
     if (!pstVpssGrpCfg->bEnable) {
         APP_PROF_LOG_PRINT(LEVEL_WARN, "VpssGrp(%d) not Enable!\n", VpssGrp);
         return CVI_SUCCESS;
     }
 
-    if (pstVpssGrpCfg->bCreate) {
-        CVI_BOOL bPending = (VpssGrp >= 0 && VpssGrp < CVI_MAX_VPSS_GRP) ? g_abVpssDestroyPending[VpssGrp] : CVI_FALSE;
-        CVI_BOOL bReady = pstVpssGrpCfg->bStarted && !bPending;
-        for (VPSS_CHN VpssChn = 0; bReady && VpssChn < VPSS_MAX_PHY_CHN_NUM; VpssChn++) {
-            if (pstVpssGrpCfg->abChnEnable[VpssChn] && !pstVpssGrpCfg->abChnCreate[VpssChn]) {
-                bReady = CVI_FALSE;
-            }
-        }
-        if (bReady) {
-            APP_PROF_LOG_PRINT(LEVEL_WARN, "VpssGrp(%d) have been created!\n", VpssGrp);
-            return CVI_SUCCESS;
-        }
-        /* Left over from a failed start or partial teardown: retry destroy
-         * instead of reporting a stopped/partially torn-down group as ready. */
-        if ((s32Ret = app_ipcam_Vpss_Destroy(VpssGrp)) != CVI_SUCCESS) {
-            return s32Ret;
-        }
+    if (!video_vpss_grp_is_empty(VpssGrp)) {
+        return -EBUSY;
+    }
+    if (pstVpssGrpCfg->VpssGrp != VpssGrp) {
+        APP_PROF_LOG_PRINT(LEVEL_ERROR, "VpssGrp(%d) != slot(%d)\n", pstVpssGrpCfg->VpssGrp, VpssGrp);
+        return -EINVAL;
     }
 
     APP_PROF_LOG_PRINT(LEVEL_INFO, "GrpID=%d isEnable=%d\n", pstVpssGrpCfg->VpssGrp, pstVpssGrpCfg->bEnable);
@@ -136,12 +165,11 @@ static int app_ipcam_Vpss_Create(VPSS_GRP VpssGrp)
         APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VPSS_CreateGrp(grp:%d) failed with %d!\n", pstVpssGrpCfg->VpssGrp, s32Ret);
         return s32Ret;
     }
-    /* From here on the group exists in the driver: any failure must destroy it. */
-    pstVpssGrpCfg->bCreate = CVI_TRUE;
+    rt->stage = VPSS_GRP_CREATED;
 
     if ((s32Ret = CVI_VPSS_ResetGrp(pstVpssGrpCfg->VpssGrp)) != CVI_SUCCESS) {
         APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VPSS_ResetGrp(grp:%d) failed with %d!\n", pstVpssGrpCfg->VpssGrp, s32Ret);
-        goto VPSS_EXIT;
+        return s32Ret;
     }
 
     // Vpss Group not support crop if online
@@ -160,12 +188,12 @@ static int app_ipcam_Vpss_Create(VPSS_GRP VpssGrp)
 
             if ((s32Ret = CVI_VPSS_SetChnAttr(pstVpssGrpCfg->VpssGrp, VpssChn, &pstVpssGrpCfg->astVpssChnAttr[VpssChn])) != CVI_SUCCESS) {
                 APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VPSS_SetChnAttr(%d) failed with %d\n", VpssChn, s32Ret);
-                goto VPSS_EXIT;
+                return s32Ret;
             }
 
             if ((s32Ret = CVI_VPSS_SetChnCrop(pstVpssGrpCfg->VpssGrp, VpssChn, &pstVpssGrpCfg->stVpssChnCropInfo[VpssChn])) != CVI_SUCCESS) {
                 APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VPSS_SetChnCrop(%d) failed with %d\n", VpssChn, s32Ret);
-                goto VPSS_EXIT;
+                return s32Ret;
             }
 
             if ((bSBMEnable) && (VpssGrp == 0) && (VpssChn == 0)) {
@@ -174,25 +202,28 @@ static int app_ipcam_Vpss_Create(VPSS_GRP VpssGrp)
                 stVpssChnBufWrap.bEnable = CVI_TRUE;
                 stVpssChnBufWrap.u32BufLine = 64;
                 stVpssChnBufWrap.u32WrapBufferSize = 5;
-                s32Ret = CVI_VPSS_SetChnBufWrapAttr(0, 0, &stVpssChnBufWrap);
+                s32Ret = CVI_VPSS_SetChnBufWrapAttr(pstVpssGrpCfg->VpssGrp, VpssChn, &stVpssChnBufWrap);
                 if (s32Ret != CVI_SUCCESS) {
                     APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VPSS_SetChnBufWrapAttr failed with %d\n", s32Ret);
-                    goto VPSS_EXIT;
+                    return s32Ret;
                 }
+                rt->buf_wrap_enabled[VpssChn] = true;
             }
 
             if ((s32Ret = CVI_VPSS_EnableChn(pstVpssGrpCfg->VpssGrp, VpssChn)) != CVI_SUCCESS) {
                 APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VPSS_EnableChn(%d) failed with %d\n", VpssChn, s32Ret);
-                goto VPSS_EXIT;
+                return s32Ret;
             }
 
-            pstVpssGrpCfg->abChnCreate[VpssChn] = CVI_TRUE;
+            rt->chn_stage[VpssChn] = VPSS_CHN_ENABLED;
+            rt->stage = VPSS_GRP_CHNS_ENABLED;
 
             if (pstVpssGrpCfg->aAttachEn[VpssChn]) {
                 if ((s32Ret = CVI_VPSS_AttachVbPool(pstVpssGrpCfg->VpssGrp, VpssChn, pstVpssGrpCfg->aAttachPool[VpssChn])) != CVI_SUCCESS) {
                     APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VPSS_AttachVbPool failed with %d\n", s32Ret);
-                    goto VPSS_EXIT;
+                    return s32Ret;
                 }
+                rt->chn_stage[VpssChn] = VPSS_CHN_VB_ATTACHED;
             }
         }
     }
@@ -200,49 +231,20 @@ static int app_ipcam_Vpss_Create(VPSS_GRP VpssGrp)
     s32Ret = CVI_VPSS_StartGrp(pstVpssGrpCfg->VpssGrp);
     if (s32Ret != CVI_SUCCESS) {
         APP_PROF_LOG_PRINT(LEVEL_ERROR, "start vpss group failed. s32Ret: 0x%x !\n", s32Ret);
-        goto VPSS_EXIT;
-    }
-    pstVpssGrpCfg->bStarted = CVI_TRUE;
-
-    return CVI_SUCCESS;
-
-VPSS_EXIT:
-    /* Undo only this group; the caller unwinds VI and SYS. */
-    app_ipcam_Vpss_Destroy(VpssGrp);
-
-    return s32Ret;
-
-}
-
-static int app_ipcam_Vpss_Unbind(VPSS_GRP VpssGrp)
-{
-    CVI_S32 s32Ret = CVI_SUCCESS;
-
-    APP_VPSS_GRP_CFG_T *pstVpssGrpCfg = &g_pstVpssCfg->astVpssGrpCfg[VpssGrp];
-    if (!pstVpssGrpCfg->bEnable) {
-        APP_PROF_LOG_PRINT(LEVEL_WARN, "VpssGrp(%d) not Enable!\n", VpssGrp);
-        return CVI_SUCCESS;
+        return s32Ret;
     }
 
-    APP_PROF_LOG_PRINT(LEVEL_INFO, "VpssGrp=%d bindMode:%d\n", VpssGrp, pstVpssGrpCfg->bBindMode);
-    
-    if (pstVpssGrpCfg->bBound) {
-        s32Ret = CVI_SYS_UnBind(&pstVpssGrpCfg->astChn[0], &pstVpssGrpCfg->astChn[1]);
-        if (s32Ret != CVI_SUCCESS) {
-            APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_SYS_UnBind failed with %#x\n", s32Ret);
-            return s32Ret;
-        }
-        pstVpssGrpCfg->bBound = CVI_FALSE;
-    }
+    rt->stage = VPSS_GRP_STARTED;
+    rt->ever_started = true;
 
     return CVI_SUCCESS;
 }
 
-static int app_ipcam_Vpss_Bind(VPSS_GRP VpssGrp)
+static int vpss_bind_grp_locked(VPSS_GRP VpssGrp)
 {
     CVI_S32 s32Ret = CVI_SUCCESS;
 
-    APP_VPSS_GRP_CFG_T *pstVpssGrpCfg = &g_pstVpssCfg->astVpssGrpCfg[VpssGrp];
+    APP_VPSS_GRP_CFG_T *pstVpssGrpCfg = &g_rt.snap.vpss.astVpssGrpCfg[VpssGrp];
     if (!pstVpssGrpCfg->bEnable) {
         APP_PROF_LOG_PRINT(LEVEL_WARN, "VpssGrp(%d) not Enable!\n", VpssGrp);
         return CVI_SUCCESS;
@@ -256,49 +258,41 @@ static int app_ipcam_Vpss_Bind(VPSS_GRP VpssGrp)
             APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_SYS_Bind failed with %#x\n", s32Ret);
             return s32Ret;
         }
-        pstVpssGrpCfg->bBound = CVI_TRUE;
+        g_rt.vpss[VpssGrp].stage = VPSS_GRP_BOUND;
     }
 
     return CVI_SUCCESS;
 }
 
-int app_ipcam_Vpss_DeInit(void)
+int video_vpss_teardown_locked(void)
 {
-    CVI_S32 s32Ret = CVI_SUCCESS;
-    CVI_S32 s32FirstErr = CVI_SUCCESS;
-
-    /* An unbind failure must not skip the destroy, and one group failing must
-     * not skip the others. */
-    for (CVI_U32 VpssGrp = 0; VpssGrp < g_pstVpssCfg->u32GrpCnt; VpssGrp++) {
-        s32Ret = app_ipcam_Vpss_Unbind(VpssGrp);
-        if (s32Ret != CVI_SUCCESS) {
-            APP_PROF_LOG_PRINT(LEVEL_ERROR, "Vpss grp(%d) Unbind failed with 0x%x!\n", VpssGrp, s32Ret);
-            if (s32FirstErr == CVI_SUCCESS) s32FirstErr = s32Ret;
-        }
-
-        s32Ret = app_ipcam_Vpss_Destroy(VpssGrp);
-        if (s32Ret != CVI_SUCCESS) {
-            APP_PROF_LOG_PRINT(LEVEL_ERROR, "Vpss grp(%d) Destroy failed with 0x%x!\n", VpssGrp, s32Ret);
-            if (s32FirstErr == CVI_SUCCESS) s32FirstErr = s32Ret;
+    int first_err = CVI_SUCCESS;
+    for (uint32_t g = 0; g < CVI_MAX_VPSS_GRP; g++) {
+        int rc = vpss_teardown_grp_locked((VPSS_GRP)g);
+        if (rc != CVI_SUCCESS && first_err == CVI_SUCCESS) {
+            first_err = rc;
         }
     }
-
-    return s32FirstErr;
+    return first_err;
 }
 
-int app_ipcam_Vpss_Init(void)
+int video_vpss_init_locked(void)
 {
     CVI_S32 s32Ret = CVI_SUCCESS;
+    uint32_t grp_cnt = g_rt.snap.vpss.u32GrpCnt;
+    if (grp_cnt > CVI_MAX_VPSS_GRP) {
+        grp_cnt = CVI_MAX_VPSS_GRP;
+    }
 
     APP_PROF_LOG_PRINT(LEVEL_INFO, "vpss init ------------------> start \n");
 
-    for (CVI_U32 VpssGrp = 0; VpssGrp < g_pstVpssCfg->u32GrpCnt; VpssGrp++) {
-        s32Ret = app_ipcam_Vpss_Create(VpssGrp);
+    for (CVI_U32 VpssGrp = 0; VpssGrp < grp_cnt; VpssGrp++) {
+        s32Ret = vpss_create_grp_locked(VpssGrp);
         if (s32Ret != CVI_SUCCESS) {
             APP_PROF_LOG_PRINT(LEVEL_ERROR, "Vpss grp(%d) Create failed with 0x%x!\n", VpssGrp, s32Ret);
             return s32Ret;
         }
-        s32Ret = app_ipcam_Vpss_Bind(VpssGrp);
+        s32Ret = vpss_bind_grp_locked(VpssGrp);
         if (s32Ret != CVI_SUCCESS) {
             APP_PROF_LOG_PRINT(LEVEL_ERROR, "Vpss grp(%d) Bind failed with 0x%x!\n", VpssGrp, s32Ret);
             return s32Ret;
@@ -308,5 +302,47 @@ int app_ipcam_Vpss_Init(void)
     APP_PROF_LOG_PRINT(LEVEL_INFO, "vpss init ------------------> end \n");
 
     return CVI_SUCCESS;
+}
+
+int app_ipcam_Vpss_DeInit(void)
+{
+    int lrc = video_rt_lock_enter();
+    if (lrc != 0) {
+        return lrc;
+    }
+    int auth = video_legacy_authorize_locked(VIDEO_LEGACY_VPSS_DEINIT);
+    if (auth != 0) {
+        video_rt_lock_leave();
+        return auth;
+    }
+    int ret = video_vpss_teardown_locked();
+    video_legacy_finish_locked(ret);
+    video_rt_lock_leave();
+    return ret;
+}
+
+int app_ipcam_Vpss_Init(void)
+{
+    int lrc = video_rt_lock_enter();
+    if (lrc != 0) {
+        return lrc;
+    }
+    int auth = video_legacy_authorize_locked(VIDEO_LEGACY_VPSS_INIT);
+    if (auth != 0) {
+        video_rt_lock_leave();
+        return auth;
+    }
+    pthread_mutex_lock(&g_cfg_lock);
+    g_rt.snap.sys  = *app_ipcam_Sys_Param_Get();
+    g_rt.snap.vpss = *app_ipcam_Vpss_Param_Get();
+    pthread_mutex_unlock(&g_cfg_lock);
+
+    int ret = video_vpss_init_locked();
+    if (ret != CVI_SUCCESS) {
+        video_vpss_teardown_locked();
+    }
+    video_legacy_finish_locked(ret);
+    video_rt_lock_leave();
+    return ret;
 }
 

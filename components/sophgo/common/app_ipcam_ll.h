@@ -2,6 +2,7 @@
 #define __APP_IPCAM_LL_H__
 
 #include <stdbool.h>
+#include <pthread.h>
 
 #ifdef __cplusplus
 extern "C"

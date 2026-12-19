@@ -1,13 +1,15 @@
 
 #include <sys/prctl.h>
 #include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
 #include <errno.h>
 
 #include <cvi_type.h>
 #include <cvi_vpss.h>
 #include <cvi_ae.h>
 
-#include "app_ipcam_paramparse.h"
+#include "video_internal.h"
 
 #define P_MAX_SIZE (2048 * 1024) //P oversize 512K lost it
 /**************************************************************************
@@ -29,11 +31,13 @@
  **************************************************************************/
 static APP_PARAM_VENC_CTX_S g_stVencCtx = { 0 }, *g_pstVencCtx = &g_stVencCtx;
 
-static pthread_t g_Venc_pthread[VENC_CHN_MAX] = { 0 };
-
 static void *g_pDataCtx[VENC_CHN_MAX] = { NULL };
 static void *g_pUserData[VENC_CHN_MAX][APP_DATA_COMSUMES_MAX] = { NULL };
 static pfpDataConsumes g_Consumes[VENC_CHN_MAX][APP_DATA_COMSUMES_MAX] = { NULL };
+static pthread_mutex_t g_cb_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_cb_done_cond = PTHREAD_COND_INITIALIZER;
+static int g_cb_inflight[VENC_CHN_MAX][APP_DATA_COMSUMES_MAX] = { { 0 } };
+static int g_cb_unregistering[VENC_CHN_MAX][APP_DATA_COMSUMES_MAX] = { { 0 } };
 
 /**************************************************************************
  *                 E X T E R N A L    R E F E R E N C E S                 *
@@ -50,17 +54,54 @@ APP_PARAM_VENC_CTX_S *app_ipcam_Venc_Param_Get(void)
 
 int app_ipcam_Venc_Consumes_Set(int chn, int index, pfpDataConsumes consume, void *pUserData)
 {
-    if (chn < 0 || chn >= VENC_CHN_MAX) {
-        return -1;
+    if (chn < 0 || chn >= VENC_CHN_MAX || index < 0 || index >= APP_DATA_COMSUMES_MAX) {
+        return -EINVAL;
     }
-    if (index < 0 || index >= APP_DATA_COMSUMES_MAX) {
-        return -1;
+    if (consume == NULL) {
+        if (tls_in_video_cb) {
+            return -EDEADLK;
+        }
+        pthread_mutex_lock(&g_cb_lock);
+        g_Consumes[chn][index] = NULL;
+        g_pUserData[chn][index] = NULL;
+        g_cb_unregistering[chn][index]++;
+        while (g_cb_inflight[chn][index] > 0) {
+            pthread_cond_wait(&g_cb_done_cond, &g_cb_lock);
+        }
+        g_cb_unregistering[chn][index]--;
+        pthread_mutex_unlock(&g_cb_lock);
+        return 0;
     }
-
+    pthread_mutex_lock(&g_cb_lock);
+    if (g_cb_unregistering[chn][index] > 0) {
+        pthread_mutex_unlock(&g_cb_lock);
+        return -EBUSY;
+    }
     g_Consumes[chn][index] = consume;
     g_pUserData[chn][index] = pUserData;
-
+    pthread_mutex_unlock(&g_cb_lock);
     return 0;
+}
+
+void video_cb_invoke(VENC_CHN ch, void *pData, void *pCtx)
+{
+    if (ch < 0 || ch >= VENC_CHN_MAX) return;
+    for (int i = 0; i < APP_DATA_COMSUMES_MAX; i++) {
+        pthread_mutex_lock(&g_cb_lock);
+        pfpDataConsumes fn = g_Consumes[ch][i];
+        void *user_data = g_pUserData[ch][i];
+        if (fn != NULL) g_cb_inflight[ch][i]++;
+        pthread_mutex_unlock(&g_cb_lock);
+        if (fn != NULL) {
+            tls_in_video_cb = true;
+            fn(pData, pCtx, user_data);
+            tls_in_video_cb = false;
+            pthread_mutex_lock(&g_cb_lock);
+            g_cb_inflight[ch][i]--;
+            if (g_cb_inflight[ch][i] == 0) pthread_cond_broadcast(&g_cb_done_cond);
+            pthread_mutex_unlock(&g_cb_lock);
+        }
+    }
 }
 
 char* app_ipcam_Postfix_Get(PAYLOAD_TYPE_E enPayload)
@@ -110,9 +151,8 @@ static CVI_S32 app_ipcam_Venc_H264Trans_Set(VENC_CHN VencChn)
     return CVI_SUCCESS;
 }
 
-static CVI_S32 app_ipcam_Venc_H264Entropy_Set(VENC_CHN VencChn)
+static CVI_S32 app_ipcam_Venc_H264Entropy_Set(VENC_CHN VencChn, const APP_VENC_CHN_CFG_S *pstVencChnCfg)
 {
-    APP_VENC_CHN_CFG_S *pstVencChnCfg = &g_pstVencCtx->astVencChnCfg[VencChn];
     VENC_H264_ENTROPY_S h264Entropy = { 0 };
     switch (pstVencChnCfg->u32Profile) {
         case H264E_PROFILE_BASELINE:
@@ -130,10 +170,9 @@ static CVI_S32 app_ipcam_Venc_H264Entropy_Set(VENC_CHN VencChn)
     return CVI_SUCCESS;
 }
 
-static CVI_S32 app_ipcam_Venc_H264Vui_Set(VENC_CHN VencChn)
+static CVI_S32 app_ipcam_Venc_H264Vui_Set(VENC_CHN VencChn, const APP_VENC_CHN_CFG_S *pstVencChnCfg)
 {
     VENC_H264_VUI_S h264Vui = { 0 };
-    APP_VENC_CHN_CFG_S *pstVencChnCfg = &g_pstVencCtx->astVencChnCfg[VencChn];
 
     APP_H264_VUI_PARAM_S stH264VuiParam;
     memset(&stH264VuiParam, 0, sizeof(APP_H264_VUI_PARAM_S));
@@ -211,10 +250,9 @@ static CVI_S32 app_ipcam_Venc_H265Trans_Set(VENC_CHN VencChn)
     return CVI_SUCCESS;
 }
 
-static CVI_S32 app_ipcam_Venc_H265Vui_Set(VENC_CHN VencChn)
+static CVI_S32 app_ipcam_Venc_H265Vui_Set(VENC_CHN VencChn, const APP_VENC_CHN_CFG_S *pstVencChnCfg)
 {
     VENC_H265_VUI_S h265Vui = { 0 };
-    APP_VENC_CHN_CFG_S *pstVencChnCfg = &g_pstVencCtx->astVencChnCfg[VencChn];
 
     APP_H265_VUI_PARAM_S stH265VuiParam;
     memset(&stH265VuiParam, 0, sizeof(APP_H265_VUI_PARAM_S));
@@ -798,13 +836,7 @@ static void _Data_Handle(void* pData, void* pArgs)
     APP_DATA_CTX_S* pDataCtx = (APP_DATA_CTX_S*)pArgs;
     APP_DATA_PARAM_S* pstDataParam = &pDataCtx->stDataParam;
     APP_VENC_CHN_CFG_S *pstVencChnCfg = (APP_VENC_CHN_CFG_S *)pstDataParam->pParam;
-    VENC_CHN VencChn = pstVencChnCfg->VencChn;
-
-    for (int i = 0; i < APP_DATA_COMSUMES_MAX; i++) {
-        if (g_Consumes[VencChn][i] != NULL) {
-            g_Consumes[VencChn][i](pData, pArgs, g_pUserData[VencChn][i]);
-        }
-    }
+    video_cb_invoke(pstVencChnCfg->VencChn, pData, pArgs);
 }
 
 static CVI_S32 _Data_Save(void **dst, void *src)
@@ -882,6 +914,18 @@ static CVI_S32 _Data_Free(void **src)
     return CVI_SUCCESS;
 }
 
+static void venc_release_held_frame(VENC_CHN VencChn, CVI_S32 vpssGrp, CVI_S32 vpssChn,
+                                    VIDEO_FRAME_INFO_S *frame, bool *held)
+{
+    if (!*held) return;
+    CVI_S32 rc = CVI_VPSS_ReleaseChnFrame(vpssGrp, vpssChn, frame);
+    *held = false;
+    if (rc != CVI_SUCCESS) {
+        APP_PROF_LOG_PRINT(LEVEL_ERROR, "vpss release Chn(%d,%d) frame failed: %#x\n", vpssGrp, vpssChn, rc);
+        atomic_store(&g_rt.venc[VencChn].frame_release_uncertain, true);
+    }
+}
+
 static void* Thread_Streaming_Proc(void* pArgs)
 {
     CVI_S32 s32Ret = CVI_SUCCESS;
@@ -890,26 +934,24 @@ static void* Thread_Streaming_Proc(void* pArgs)
     CVI_S32 vpssGrp = pastVencChnCfg->VpssGrp;
     CVI_S32 vpssChn = pastVencChnCfg->VpssChn;
     CVI_S32 iTime = GetCurTimeInMsec();
+    venc_chn_runtime_t *rt = &g_rt.venc[VencChn];
+    void *exit_status = (CVI_VOID *)CVI_SUCCESS;
 
     CVI_CHAR TaskName[64] = { '\0' };
     sprintf(TaskName, "Thread_Venc%d_Proc", VencChn);
     prctl(PR_SET_NAME, TaskName, 0, 0, 0);
     APP_PROF_LOG_PRINT(LEVEL_INFO, "Venc channel_%d start running\n", VencChn);
 
-    /* bStart is set by app_ipcam_Venc_Start before this thread is created.
-     * Setting it here raced with app_ipcam_Venc_Stop: a stop that ran first
-     * saw bStart == false, skipped the join, and the thread then ran on
-     * against a destroyed VPSS group. */
+    VIDEO_FRAME_INFO_S stVpssFrame = { 0 };
+    bool bFrameHeld = false; // VPSS frame acquired, not yet released
 
     // allocated once and reused: GetStream fills it every frame
     VENC_PACK_S *pstPacks = (VENC_PACK_S *)malloc(sizeof(VENC_PACK_S) * H26X_MAX_NUM_PACKS);
     if (pstPacks == NULL) {
         APP_PROF_LOG_PRINT(LEVEL_ERROR, "streaming malloc memory failed!\n");
-        return (CVI_VOID *)CVI_FAILURE;
+        exit_status = (CVI_VOID *)CVI_FAILURE;
+        goto EXIT_WORKER;
     }
-
-    VIDEO_FRAME_INFO_S stVpssFrame = { 0 };
-    bool bFrameHeld = false; // VPSS frame acquired, not yet released
 
     const int src_fps = (int)pastVencChnCfg->u32SrcFrameRate;
     const int dst_fps = (int)pastVencChnCfg->u32DstFrameRate;
@@ -919,14 +961,11 @@ static void* Thread_Streaming_Proc(void* pArgs)
     /* Preserve the first frame, then maintain the nominal dst/src ratio. */
     CVI_U64 frame_credit = gate_frames ? src_fps - dst_fps : 0;
 
-    while (__atomic_load_n(&pastVencChnCfg->bStart, __ATOMIC_ACQUIRE)) {
+    while (!atomic_load(&rt->stop_req)) {
         // a frame from the previous iteration (left held by select timeout /
         // EINTR continues) must be released before acquiring a new one,
         // otherwise VB blocks leak until the pool is exhausted
-        if (bFrameHeld) {
-            CVI_VPSS_ReleaseChnFrame(vpssGrp, vpssChn, &stVpssFrame);
-            bFrameHeld = false;
-        }
+        venc_release_held_frame(VencChn, vpssGrp, vpssChn, &stVpssFrame, &bFrameHeld);
         stVpssFrame = (VIDEO_FRAME_INFO_S){ 0 };
 
         if (pastVencChnCfg->enBindMode == VENC_BIND_DISABLE) {
@@ -943,34 +982,19 @@ static void* Thread_Streaming_Proc(void* pArgs)
             if (gate_frames) {
                 frame_credit += dst_fps;
                 if (frame_credit < (CVI_U64)src_fps) {
-                    s32Ret = CVI_VPSS_ReleaseChnFrame(vpssGrp, vpssChn, &stVpssFrame);
-                    if (s32Ret != CVI_SUCCESS) {
-                        APP_PROF_LOG_PRINT(LEVEL_ERROR, "vpss release dropped frame failed: %#x\n", s32Ret);
-                    }
-                    bFrameHeld = false;
+                    venc_release_held_frame(VencChn, vpssGrp, vpssChn, &stVpssFrame, &bFrameHeld);
                     continue;
                 }
                 frame_credit -= src_fps;
             }
 
             if (pastVencChnCfg->no_need_venc) {
-                for (uint32_t i = 0; i < APP_DATA_COMSUMES_MAX; i++) {
-                    if (g_Consumes[VencChn][i]) {
-                        g_Consumes[VencChn][i](&stVpssFrame, pastVencChnCfg, g_pUserData[VencChn][i]);
-                    }
-                }
-                // release vpss frame
-                s32Ret = CVI_VPSS_ReleaseChnFrame(vpssGrp, vpssChn, &stVpssFrame);
-                if (s32Ret != CVI_SUCCESS)
-                    APP_PROF_LOG_PRINT(LEVEL_ERROR, "vpss release Chn-frame failed with:0x%x\n", s32Ret);
-                bFrameHeld = false;
+                video_cb_invoke(VencChn, &stVpssFrame, pastVencChnCfg);
+                venc_release_held_frame(VencChn, vpssGrp, vpssChn, &stVpssFrame, &bFrameHeld);
                 continue;
-            } else if (CVI_VENC_SendFrame(VencChn, &stVpssFrame, 3000) != CVI_SUCCESS) { /* takes 0~1ms */
+            } else if ((s32Ret = CVI_VENC_SendFrame(VencChn, &stVpssFrame, 3000)) != CVI_SUCCESS) { /* takes 0~1ms */
                 APP_PROF_LOG_PRINT(LEVEL_ERROR, "Venc send frame failed with %#x\n", s32Ret);
-                s32Ret = CVI_VPSS_ReleaseChnFrame(vpssGrp, vpssChn, &stVpssFrame);
-                if (s32Ret != CVI_SUCCESS)
-                    APP_PROF_LOG_PRINT(LEVEL_ERROR, "vpss release Chn-frame failed with:0x%x\n", s32Ret);
-                bFrameHeld = false;
+                venc_release_held_frame(VencChn, vpssGrp, vpssChn, &stVpssFrame, &bFrameHeld);
                 continue;
             }
         }
@@ -979,7 +1003,8 @@ static void* Thread_Streaming_Proc(void* pArgs)
         CVI_S32 vencFd = CVI_VENC_GetFd(VencChn);
         if (vencFd <= 0) {
             APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VENC_GetFd failed with%#x!\n", vencFd);
-            break;
+            exit_status = (CVI_VOID *)CVI_FAILURE;
+            goto EXIT_WORKER;
         }
         fd_set readFds;
         FD_ZERO(&readFds);
@@ -994,7 +1019,8 @@ static void* Thread_Streaming_Proc(void* pArgs)
             if (errno == EINTR)
                 continue;
             APP_PROF_LOG_PRINT(LEVEL_ERROR, "VencChn(%d) select failed!\n", VencChn);
-            break;
+            exit_status = (CVI_VOID *)CVI_FAILURE;
+            goto EXIT_WORKER;
         } else if (s32Ret == 0) {
             APP_PROF_LOG_PRINT(LEVEL_DEBUG, "VencChn(%d) select timeout %u ms \n",
                 VencChn, (GetCurTimeInMsec() - iTime));
@@ -1007,12 +1033,14 @@ static void* Thread_Streaming_Proc(void* pArgs)
 
         ISP_EXP_INFO_S stExpInfo;
         memset(&stExpInfo, 0, sizeof(stExpInfo));
-        CVI_ISP_QueryExposureInfo(0, &stExpInfo);
-        CVI_S32 timeout = (1000 * 2) / (stExpInfo.u32Fps / 100); // u32Fps = fps * 100
+        CVI_S32 timeout = 2000;
+        if (CVI_ISP_QueryExposureInfo(0, &stExpInfo) == CVI_SUCCESS) {
+            CVI_U32 fps_int = stExpInfo.u32Fps / 100; // u32Fps = fps * 100
+            if (fps_int > 0) timeout = (1000 * 2) / (CVI_S32)fps_int;
+        }
         s32Ret = CVI_VENC_GetStream(VencChn, &stStream, timeout);
         if (pastVencChnCfg->enBindMode == VENC_BIND_DISABLE) {
-            CVI_VPSS_ReleaseChnFrame(vpssGrp, vpssChn, &stVpssFrame);
-            bFrameHeld = false;
+            venc_release_held_frame(VencChn, vpssGrp, vpssChn, &stVpssFrame, &bFrameHeld);
         }
         if (s32Ret != CVI_SUCCESS || (0 == stStream.u32PackCount)) {
             APP_PROF_LOG_PRINT(LEVEL_WARN, "CVI_VENC_GetStream, VencChn(%d) cnt(%d), s32Ret = 0x%X timeout:%d %d\n",
@@ -1040,14 +1068,14 @@ static void* Thread_Streaming_Proc(void* pArgs)
     CONTINUE:;
     }
 
-    // a frame may still be held when leaving via break/continue-guarded exits
-    if (bFrameHeld) {
-        CVI_VPSS_ReleaseChnFrame(vpssGrp, vpssChn, &stVpssFrame);
+EXIT_WORKER:
+    if (!atomic_load(&rt->stop_req)) {
+        atomic_store(&rt->worker_exited_early, true);
     }
-
+    venc_release_held_frame(VencChn, vpssGrp, vpssChn, &stVpssFrame, &bFrameHeld);
     free(pstPacks);
 
-    return (CVI_VOID*)CVI_SUCCESS;
+    return exit_status;
 }
 
 static void app_ipcam_VencRemap(void)
@@ -1059,11 +1087,88 @@ static void app_ipcam_VencRemap(void)
     APP_PROF_LOG_PRINT(LEVEL_INFO, "[%s](%d) Exit -\n", __func__, __LINE__);
 }
 
-int app_ipcam_Venc_Init(APP_VENC_CHN_E VencIdx)
+bool video_venc_is_empty(void)
+{
+    for (int ch = 0; ch < VENC_CHN_MAX; ch++) {
+        const venc_chn_runtime_t *rt = &g_rt.venc[ch];
+        if (rt->created || rt->llist_inited || rt->recv_started ||
+            rt->chn_bound || rt->thread_joinable || rt->thread_join_failed ||
+            rt->llist_join_failed || atomic_load(&rt->frame_release_uncertain)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool video_venc_blocks_vpss_grp(VPSS_GRP grp)
+{
+    for (VENC_CHN ch = 0; ch < VENC_CHN_MAX; ch++) {
+        const venc_chn_runtime_t *rt = &g_rt.venc[ch];
+        if (rt->chn_bound &&
+            rt->bind_src.enModId == CVI_ID_VPSS &&
+            rt->bind_src.s32DevId == (CVI_S32)grp) {
+            return true;
+        }
+        if ((rt->thread_joinable || rt->thread_join_failed || rt->llist_join_failed ||
+             rt->recv_started || rt->created ||
+             atomic_load(&rt->frame_release_uncertain)) &&
+            rt->vpss_grp == grp) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool video_venc_any_worker_exited_early(void)
+{
+    for (int ch = 0; ch < VENC_CHN_MAX; ch++) {
+        if (atomic_load(&g_rt.venc[ch].worker_exited_early)) return true;
+    }
+    return false;
+}
+
+static int venc_validate_vpss_source(const APP_VENC_CHN_CFG_S *cfg)
+{
+    if (cfg->VpssGrp >= CVI_MAX_VPSS_GRP || cfg->VpssChn >= VPSS_MAX_PHY_CHN_NUM) {
+        return -EINVAL;
+    }
+    const vpss_grp_runtime_t *vpss = &g_rt.vpss[cfg->VpssGrp];
+    if (vpss->stage != VPSS_GRP_STARTED && vpss->stage != VPSS_GRP_BOUND) {
+        APP_PROF_LOG_PRINT(LEVEL_ERROR, "VENC(%d) VPSS grp %u not active (stage=%d)\n",
+                           cfg->VencChn, cfg->VpssGrp, vpss->stage);
+        return -EINVAL;
+    }
+    vpss_chn_stage_t chn_stage = vpss->chn_stage[cfg->VpssChn];
+    if (chn_stage != VPSS_CHN_ENABLED && chn_stage != VPSS_CHN_VB_ATTACHED) {
+        APP_PROF_LOG_PRINT(LEVEL_ERROR, "VENC(%d) VPSS(%u,%u) chn not enabled (stage=%d)\n",
+                           cfg->VencChn, cfg->VpssGrp, cfg->VpssChn, chn_stage);
+        return -EINVAL;
+    }
+    if (cfg->enBindMode != VENC_BIND_DISABLE) {
+        if (cfg->astChn[0].enModId != CVI_ID_VPSS ||
+            cfg->astChn[0].s32DevId != (CVI_S32)cfg->VpssGrp ||
+            cfg->astChn[0].s32ChnId < 0 ||
+            cfg->astChn[0].s32ChnId >= VPSS_MAX_PHY_CHN_NUM ||
+            cfg->astChn[1].enModId != CVI_ID_VENC ||
+            cfg->astChn[1].s32ChnId != cfg->VencChn) {
+            APP_PROF_LOG_PRINT(LEVEL_ERROR, "VENC(%d) invalid bind endpoints\n", cfg->VencChn);
+            return -EINVAL;
+        }
+        vpss_chn_stage_t bind_chn = vpss->chn_stage[cfg->astChn[0].s32ChnId];
+        if (bind_chn != VPSS_CHN_ENABLED && bind_chn != VPSS_CHN_VB_ATTACHED) {
+            APP_PROF_LOG_PRINT(LEVEL_ERROR, "VENC(%d) bind VPSS(%d,%d) chn not enabled\n",
+                               cfg->VencChn, cfg->astChn[0].s32DevId, cfg->astChn[0].s32ChnId);
+            return -EINVAL;
+        }
+    }
+    return 0;
+}
+
+int video_venc_init_locked(APP_VENC_CHN_E VencIdx)
 {
     CVI_S32 s32Ret = CVI_SUCCESS;
-    APP_PARAM_SYS_CFG_S *pstSysCfg = app_ipcam_Sys_Param_Get();
-    CVI_BOOL bSBMEnable = pstSysCfg->bSBMEnable;
+    CVI_BOOL bSBMEnable = g_rt.snap.sys.bSBMEnable;
+    APP_PARAM_VENC_CTX_S *g_pstVencCtx = &g_rt.snap.venc;
     CVI_S32 iTime;
 
     APP_PROF_LOG_PRINT(LEVEL_INFO, "Ven init ------------------> start \n");
@@ -1071,15 +1176,47 @@ int app_ipcam_Venc_Init(APP_VENC_CHN_E VencIdx)
     static pthread_once_t venc_remap_once = PTHREAD_ONCE_INIT;
     pthread_once(&venc_remap_once, app_ipcam_VencRemap);
 
-    for (VENC_CHN s32ChnIdx = 0; s32ChnIdx < g_pstVencCtx->s32VencChnCnt; s32ChnIdx++) {
+    int chn_cnt = g_pstVencCtx->s32VencChnCnt;
+    if (chn_cnt < 0 || chn_cnt > VENC_CHN_MAX) return -EINVAL;
+
+    bool seen[VENC_CHN_MAX] = {false};
+    for (VENC_CHN s32ChnIdx = 0; s32ChnIdx < chn_cnt; s32ChnIdx++) {
+        const APP_VENC_CHN_CFG_S *cfg = &g_pstVencCtx->astVencChnCfg[s32ChnIdx];
+        if (!cfg->bEnable || !((VencIdx >> s32ChnIdx) & 0x01)) {
+            continue;
+        }
+        VENC_CHN ch = cfg->VencChn;
+        if (ch < 0 || ch >= VENC_CHN_MAX || seen[ch]) {
+            return -EINVAL;
+        }
+        seen[ch] = true;
+        int src_rc = venc_validate_vpss_source(cfg);
+        if (src_rc != 0) {
+            return src_rc;
+        }
+        const venc_chn_runtime_t *rt = &g_rt.venc[ch];
+        if (rt->created || rt->llist_inited || rt->recv_started ||
+            rt->chn_bound || rt->thread_joinable || rt->thread_join_failed ||
+            rt->llist_join_failed || atomic_load(&rt->frame_release_uncertain)) {
+            return -EBUSY;
+        }
+    }
+
+    for (VENC_CHN s32ChnIdx = 0; s32ChnIdx < chn_cnt; s32ChnIdx++) {
         APP_VENC_CHN_CFG_S *pstVencChnCfg = &g_pstVencCtx->astVencChnCfg[s32ChnIdx];
         APP_VENC_ROI_CFG_S *pstVencRoiCfg = g_pstVencCtx->astRoiCfg;
         VENC_CHN VencChn = pstVencChnCfg->VencChn;
-        if ((!pstVencChnCfg->bEnable) || (pstVencChnCfg->bStart))
+        if (!pstVencChnCfg->bEnable)
             continue;
 
         if (!((VencIdx >> s32ChnIdx) & 0x01))
             continue;
+
+        venc_chn_runtime_t *rt = &g_rt.venc[VencChn];
+        rt->slot_idx = s32ChnIdx;
+        rt->vpss_grp = pstVencChnCfg->VpssGrp;
+        rt->bind_src = pstVencChnCfg->astChn[0];
+        rt->bind_dst = pstVencChnCfg->astChn[1];
 
         APP_PROF_LOG_PRINT(LEVEL_TRACE, "Ven_%d init info\n", VencChn);
         APP_PROF_LOG_PRINT(LEVEL_TRACE, "VpssGrp=%d VpssChn=%d size_W=%d size_H=%d CodecType=%d save_path=%s\n", 
@@ -1090,28 +1227,22 @@ int app_ipcam_Venc_Init(APP_VENC_CHN_E VencIdx)
         VENC_CHN_ATTR_S stVencChnAttr, *pstVencChnAttr = &stVencChnAttr;
         memset(&stVencChnAttr, 0, sizeof(stVencChnAttr));
 
-        /* Venc channel validity check */
-        if (VencChn != pstVencChnCfg->VencChn) {
-            APP_PROF_LOG_PRINT(LEVEL_ERROR,"VencChn error %d\n", VencChn);
-            goto VENC_EXIT;
-        }
-
         s32Ret = app_ipcam_Venc_Chn_Attr_Set(&pstVencChnAttr->stVencAttr, pstVencChnCfg);
         if (s32Ret != CVI_SUCCESS) {
             APP_PROF_LOG_PRINT(LEVEL_ERROR,"media_venc_set_attr [%d] failed with 0x%x\n", VencChn, s32Ret);
-            goto VENC_EXIT;
+            return s32Ret;
         }
 
         s32Ret = app_ipcam_Venc_Gop_Attr_Set(&pstVencChnAttr->stGopAttr, pstVencChnCfg);
         if (s32Ret != CVI_SUCCESS) {
             APP_PROF_LOG_PRINT(LEVEL_ERROR,"media_venc_set_gop [%d] failed with 0x%x\n", VencChn, s32Ret);
-            goto VENC_EXIT;
+            return s32Ret;
         }
 
         s32Ret = app_ipcam_Venc_Rc_Attr_Set(&pstVencChnAttr->stRcAttr, pstVencChnCfg);
         if (s32Ret != CVI_SUCCESS) {
             APP_PROF_LOG_PRINT(LEVEL_ERROR,"media_venc_set_rc_attr [%d] failed with 0x%x\n", VencChn, s32Ret);
-            goto VENC_EXIT;
+            return s32Ret;
         }
 
         app_ipcam_Venc_Attr_Check(pstVencChnAttr);
@@ -1122,83 +1253,36 @@ int app_ipcam_Venc_Init(APP_VENC_CHN_E VencIdx)
         s32Ret = CVI_VENC_CreateChn(VencChn, pstVencChnAttr);
         if (s32Ret != CVI_SUCCESS) {
             APP_PROF_LOG_PRINT(LEVEL_ERROR,"CVI_VENC_CreateChn [%d] failed with 0x%x\n", VencChn, s32Ret);
-            goto VENC_EXIT;
+            return s32Ret;
         }
-        pstVencChnCfg->bCreate = CVI_TRUE;
+        rt->created = true;
         APP_PROF_LOG_PRINT(LEVEL_WARN, "venc_%d CVI_VENC_CreateChn takes %u ms \n", VencChn, (GetCurTimeInMsec() - iTime));
 
         if ((enCodecType == PT_H265) || (enCodecType == PT_H264)) {
             if (enCodecType == PT_H264)
             {
-                s32Ret = app_ipcam_Venc_H264Entropy_Set(VencChn);
-                if (s32Ret != CVI_SUCCESS) {
-                    APP_PROF_LOG_PRINT(LEVEL_ERROR,"app_ipcam_Venc_H264Entropy_Set [%d] failed with 0x%x\n", VencChn, s32Ret);
-                    goto VENC_EXIT;
-                }
-                s32Ret = app_ipcam_Venc_H264Trans_Set(VencChn);
-                if (s32Ret != CVI_SUCCESS) {
-                    APP_PROF_LOG_PRINT(LEVEL_ERROR,"app_ipcam_Venc_H264Trans_Set [%d] failed with 0x%x\n", VencChn, s32Ret);
-                    goto VENC_EXIT;
-                }
-                s32Ret = app_ipcam_Venc_H264Vui_Set(VencChn);
-                if (s32Ret != CVI_SUCCESS) {
-                    APP_PROF_LOG_PRINT(LEVEL_ERROR,"app_ipcam_Venc_H264Vui_Set [%d] failed with 0x%x\n", VencChn, s32Ret);
-                    goto VENC_EXIT;
-                }
-                s32Ret = app_ipcam_Venc_Roi_Set(VencChn, pstVencRoiCfg);
-                if (s32Ret != CVI_SUCCESS) {
-                    APP_PROF_LOG_PRINT(LEVEL_ERROR,"app_ipcam_Venc_Roi_Set [%d] failed with 0x%x\n", VencChn, s32Ret);
-                    goto VENC_EXIT;
-                }
+                if ((s32Ret = app_ipcam_Venc_H264Entropy_Set(VencChn, pstVencChnCfg)) != CVI_SUCCESS) return s32Ret;
+                if ((s32Ret = app_ipcam_Venc_H264Trans_Set(VencChn)) != CVI_SUCCESS) return s32Ret;
+                if ((s32Ret = app_ipcam_Venc_H264Vui_Set(VencChn, pstVencChnCfg)) != CVI_SUCCESS) return s32Ret;
+                if ((s32Ret = app_ipcam_Venc_Roi_Set(VencChn, pstVencRoiCfg)) != CVI_SUCCESS) return s32Ret;
             } else {
-                s32Ret = app_ipcam_Venc_H265Trans_Set(VencChn);
-                if (s32Ret != CVI_SUCCESS) {
-                    APP_PROF_LOG_PRINT(LEVEL_ERROR,"app_ipcam_Venc_H265Trans_Set [%d] failed with 0x%x\n", VencChn, s32Ret);
-                    goto VENC_EXIT;
-                }
-                s32Ret = app_ipcam_Venc_H265Vui_Set(VencChn);
-                if (s32Ret != CVI_SUCCESS) {
-                    APP_PROF_LOG_PRINT(LEVEL_ERROR,"app_ipcam_Venc_H265Vui_Set [%d] failed with 0x%x\n", VencChn, s32Ret);
-                    goto VENC_EXIT;
-                }
+                if ((s32Ret = app_ipcam_Venc_H265Trans_Set(VencChn)) != CVI_SUCCESS) return s32Ret;
+                if ((s32Ret = app_ipcam_Venc_H265Vui_Set(VencChn, pstVencChnCfg)) != CVI_SUCCESS) return s32Ret;
             }
-            s32Ret = app_ipcam_Venc_Rc_Param_Set(VencChn, enCodecType, pstVencChnCfg->enRcMode, &pstVencChnCfg->stRcParam);
-                if (s32Ret != CVI_SUCCESS) {
-                APP_PROF_LOG_PRINT(LEVEL_ERROR,"Venc_%d RC Param Set failed with 0x%x\n", VencChn, s32Ret);
-                goto VENC_EXIT;
-            }
-
-            s32Ret = app_ipcam_Venc_FrameLost_Set(VencChn, &pstVencChnCfg->stFrameLostCtrl);
-                if (s32Ret != CVI_SUCCESS) {
-                APP_PROF_LOG_PRINT(LEVEL_ERROR,"Venc_%d RC frame lost control failed with 0x%x\n", VencChn, s32Ret);
-                goto VENC_EXIT;
-            }
+            if ((s32Ret = app_ipcam_Venc_Rc_Param_Set(VencChn, enCodecType, pstVencChnCfg->enRcMode, &pstVencChnCfg->stRcParam)) != CVI_SUCCESS) return s32Ret;
+            if ((s32Ret = app_ipcam_Venc_FrameLost_Set(VencChn, &pstVencChnCfg->stFrameLostCtrl)) != CVI_SUCCESS) return s32Ret;
         } else if (enCodecType == PT_JPEG) {
-            s32Ret = app_ipcam_Venc_Jpeg_Param_Set(VencChn, &pstVencChnCfg->stJpegCodecParam);
-                if (s32Ret != CVI_SUCCESS) {
-                APP_PROF_LOG_PRINT(LEVEL_ERROR,"Venc_%d JPG Param Set failed with 0x%x\n", VencChn, s32Ret);
-                goto VENC_EXIT;
-            }
+            if ((s32Ret = app_ipcam_Venc_Jpeg_Param_Set(VencChn, &pstVencChnCfg->stJpegCodecParam)) != CVI_SUCCESS) return s32Ret;
         }
 
-        if (bSBMEnable) {
-            if ((s32ChnIdx != 0) && (pstVencChnCfg->enBindMode != VENC_BIND_DISABLE)) {
-                s32Ret = CVI_SYS_Bind(&pstVencChnCfg->astChn[0], &pstVencChnCfg->astChn[1]);
-                if (s32Ret != CVI_SUCCESS) {
-                    APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_SYS_Bind failed with %#x\n", s32Ret);
-                    goto VENC_EXIT;
-                }
-                pstVencChnCfg->bBound = CVI_TRUE;
+        if ((!bSBMEnable && pstVencChnCfg->enBindMode != VENC_BIND_DISABLE) ||
+            (bSBMEnable && s32ChnIdx != 0 && pstVencChnCfg->enBindMode != VENC_BIND_DISABLE)) {
+            s32Ret = CVI_SYS_Bind(&pstVencChnCfg->astChn[0], &pstVencChnCfg->astChn[1]);
+            if (s32Ret != CVI_SUCCESS) {
+                APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_SYS_Bind failed with %#x\n", s32Ret);
+                return s32Ret;
             }
-        } else {
-            if (pstVencChnCfg->enBindMode != VENC_BIND_DISABLE) {
-                s32Ret = CVI_SYS_Bind(&pstVencChnCfg->astChn[0], &pstVencChnCfg->astChn[1]);
-                if (s32Ret != CVI_SUCCESS) {
-                    APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_SYS_Bind failed with %#x\n", s32Ret);
-                    goto VENC_EXIT;
-                }
-                pstVencChnCfg->bBound = CVI_TRUE;
-            }
+            rt->chn_bound = true;
         }
 
         { // init LList
@@ -1208,149 +1292,220 @@ int app_ipcam_Venc_Init(APP_VENC_CHN_E VencIdx)
             stDataParam.fpDataFree = _Data_Free;
             stDataParam.fpDataHandle = _Data_Handle;
             s32Ret = app_ipcam_LList_Data_Init(&g_pDataCtx[VencChn], &stDataParam);
-            if (s32Ret != CVI_SUCCESS) {
+            if (s32Ret != 0) {
                 APP_PROF_LOG_PRINT(LEVEL_ERROR, "Link list data init failed with %#x\n", s32Ret);
-                goto VENC_EXIT;
+                return s32Ret;
             }
+            rt->llist_inited = true;
         }
     }
 
     APP_PROF_LOG_PRINT(LEVEL_INFO, "Ven init ------------------> done \n");
 
     return CVI_SUCCESS;
-
-VENC_EXIT:
-    /* Undo only the channels this function created; the caller unwinds VPSS,
-     * VI and SYS. */
-    app_ipcam_Venc_Stop(VencIdx);
-
-    return s32Ret;
 }
 
-int app_ipcam_Venc_Start(APP_VENC_CHN_E VencIdx)
+int video_venc_start_locked(APP_VENC_CHN_E VencIdx)
 {
     CVI_S32 s32Ret = CVI_SUCCESS;
-    APP_PARAM_SYS_CFG_S *pstSysCfg = app_ipcam_Sys_Param_Get();
-    CVI_BOOL bSBMEnable = pstSysCfg->bSBMEnable;
+    CVI_BOOL bSBMEnable = g_rt.snap.sys.bSBMEnable;
+    APP_PARAM_VENC_CTX_S *g_pstVencCtx = &g_rt.snap.venc;
+    int chn_cnt = g_pstVencCtx->s32VencChnCnt;
+    if (chn_cnt < 0 || chn_cnt > VENC_CHN_MAX) return -EINVAL;
 
-    for (VENC_CHN s32ChnIdx = 0; s32ChnIdx < g_pstVencCtx->s32VencChnCnt; s32ChnIdx++) {
+    bool seen[VENC_CHN_MAX] = {false};
+    for (VENC_CHN s32ChnIdx = 0; s32ChnIdx < chn_cnt; s32ChnIdx++) {
+        const APP_VENC_CHN_CFG_S *cfg = &g_pstVencCtx->astVencChnCfg[s32ChnIdx];
+        if (!cfg->bEnable || !((VencIdx >> s32ChnIdx) & 0x01)) {
+            continue;
+        }
+        VENC_CHN ch = cfg->VencChn;
+        if (ch < 0 || ch >= VENC_CHN_MAX || seen[ch]) {
+            return -EINVAL;
+        }
+        seen[ch] = true;
+        int src_rc = venc_validate_vpss_source(cfg);
+        if (src_rc != 0) {
+            return src_rc;
+        }
+        const venc_chn_runtime_t *rt = &g_rt.venc[ch];
+        if (!rt->created || !rt->llist_inited || rt->slot_idx != s32ChnIdx ||
+            rt->recv_started || rt->thread_joinable || rt->thread_join_failed ||
+            rt->llist_join_failed || atomic_load(&rt->frame_release_uncertain) ||
+            atomic_load(&rt->worker_exited_early)) {
+            return -EPERM;
+        }
+    }
+
+    for (VENC_CHN s32ChnIdx = 0; s32ChnIdx < chn_cnt; s32ChnIdx++) {
         APP_VENC_CHN_CFG_S *pstVencChnCfg = &g_pstVencCtx->astVencChnCfg[s32ChnIdx];
         VENC_CHN VencChn = pstVencChnCfg->VencChn;
-        if ((!pstVencChnCfg->bEnable) || (pstVencChnCfg->bStart))
+        if (!pstVencChnCfg->bEnable || !((VencIdx >> s32ChnIdx) & 0x01))
             continue;
-
-        if (!((VencIdx >> s32ChnIdx) & 0x01))
-            continue;
+        venc_chn_runtime_t *rt = &g_rt.venc[VencChn];
 
         VENC_RECV_PIC_PARAM_S stRecvParam = {0};
         stRecvParam.s32RecvPicNum = -1;
 
-        APP_CHK_RET(CVI_VENC_StartRecvFrame(VencChn, &stRecvParam), "Start recv frame");
-       
-        if (bSBMEnable) {
-            if ((s32ChnIdx == 0) && (pstVencChnCfg->enBindMode != VENC_BIND_DISABLE)) {
-                s32Ret = CVI_SYS_Bind(&pstVencChnCfg->astChn[0], &pstVencChnCfg->astChn[1]);
-                if (s32Ret != CVI_SUCCESS) {
-                    APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_SYS_Bind failed with %#x\n", s32Ret);
-                } else {
-                    pstVencChnCfg->bBound = CVI_TRUE;
-                }
+        s32Ret = CVI_VENC_StartRecvFrame(VencChn, &stRecvParam);
+        if (s32Ret != CVI_SUCCESS) return s32Ret;
+        rt->recv_started = true;
+
+        if (bSBMEnable && (s32ChnIdx == 0) && (pstVencChnCfg->enBindMode != VENC_BIND_DISABLE)) {
+            s32Ret = CVI_SYS_Bind(&pstVencChnCfg->astChn[0], &pstVencChnCfg->astChn[1]);
+            if (s32Ret != CVI_SUCCESS) {
+                APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_SYS_Bind failed with %#x\n", s32Ret);
+                return s32Ret;
             }
+            rt->chn_bound = true;
         }
+
+        atomic_store(&rt->stop_req, false);
+        atomic_store(&rt->worker_exited_early, false);
 
         pthread_attr_t pthread_attr;
         pthread_attr_init(&pthread_attr);
-
-        pfp_task_entry fun_entry = NULL;
         struct sched_param param;
         param.sched_priority = 80;
         pthread_attr_setschedpolicy(&pthread_attr, SCHED_RR);
         pthread_attr_setschedparam(&pthread_attr, &param);
         pthread_attr_setinheritsched(&pthread_attr, PTHREAD_EXPLICIT_SCHED);
-        fun_entry = Thread_Streaming_Proc;
 
-        g_Venc_pthread[VencChn] = 0;
-        __atomic_store_n(&pstVencChnCfg->bStart, CVI_TRUE, __ATOMIC_RELEASE);
-        s32Ret = pthread_create(
-            &g_Venc_pthread[VencChn],
-            &pthread_attr,
-            fun_entry,
-            (CVI_VOID*)pstVencChnCfg);
-        if (s32Ret) {
+        s32Ret = pthread_create(&rt->tid, &pthread_attr, Thread_Streaming_Proc, (CVI_VOID*)pstVencChnCfg);
+        pthread_attr_destroy(&pthread_attr);
+        if (s32Ret != 0) {
             APP_PROF_LOG_PRINT(LEVEL_ERROR, "[Chn %d]pthread_create failed:0x%x\n", VencChn, s32Ret);
-            __atomic_store_n(&pstVencChnCfg->bStart, CVI_FALSE, __ATOMIC_RELEASE);
-            g_Venc_pthread[VencChn] = 0;
-            return CVI_FAILURE;
+            return -EIO;
         }
+        rt->thread_joinable = true;
     }
 
     return CVI_SUCCESS;
 }
 
-int app_ipcam_Venc_Stop(APP_VENC_CHN_E VencIdx)
+int video_venc_teardown_locked(APP_VENC_CHN_E VencIdx)
 {
-    CVI_S32 s32Ret;
-    CVI_S32 s32FirstErr = CVI_SUCCESS;
+    int first_err = CVI_SUCCESS;
 
-    APP_PROF_LOG_PRINT(LEVEL_INFO, "Venc Count=%d and will stop VencChn=0x%x\n", g_pstVencCtx->s32VencChnCnt, VencIdx);
-    /* Also handles channels that were created but never started (a failed
-     * init or start), and keeps going when a step fails so that every
-     * channel is destroyed and its thread joined before VPSS is torn down. */
-    for (VENC_CHN s32ChnIdx = 0; s32ChnIdx < g_pstVencCtx->s32VencChnCnt; s32ChnIdx++) {
-        APP_VENC_CHN_CFG_S *pstVencChnCfg = &g_pstVencCtx->astVencChnCfg[s32ChnIdx];
-        VENC_CHN VencChn = pstVencChnCfg->VencChn;
-
-        if (!((VencIdx >> s32ChnIdx) & 0x01))
+    APP_PROF_LOG_PRINT(LEVEL_INFO, "Venc teardown VencChn=0x%x\n", VencIdx);
+    for (VENC_CHN VencChn = 0; VencChn < VENC_CHN_MAX; VencChn++) {
+        venc_chn_runtime_t *rt = &g_rt.venc[VencChn];
+        if (!rt->thread_joinable && !rt->thread_join_failed && !rt->llist_join_failed &&
+            !rt->chn_bound && !rt->recv_started && !rt->created && !rt->llist_inited) {
             continue;
+        }
+        if (VencIdx != APP_VENC_ALL) {
+            if (rt->slot_idx < 0 || !((VencIdx >> rt->slot_idx) & 0x01)) {
+                continue;
+            }
+        }
 
-        /* read by the streaming thread on every iteration */
-        __atomic_store_n(&pstVencChnCfg->bStart, CVI_FALSE, __ATOMIC_RELEASE);
-        if (g_Venc_pthread[VencChn] != 0) {
-            pthread_join(g_Venc_pthread[VencChn], CVI_NULL);
+        if (rt->thread_joinable) {
+            atomic_store(&rt->stop_req, true);
+            int jrc = pthread_join(rt->tid, CVI_NULL);
+            if (jrc != 0) {
+                rt->thread_join_failed = true;
+                rt->thread_joinable = false;
+                if (first_err == CVI_SUCCESS) first_err = (jrc > 0) ? -jrc : jrc;
+                continue;
+            }
             APP_PROF_LOG_PRINT(LEVEL_WARN, "Venc_%d Streaming Proc done \n", VencChn);
-            g_Venc_pthread[VencChn] = 0;
+            rt->thread_joinable = false;
+            atomic_store(&rt->worker_exited_early, false);
         }
-
-        if (pstVencChnCfg->bBound) {
-            s32Ret = CVI_SYS_UnBind(&pstVencChnCfg->astChn[0], &pstVencChnCfg->astChn[1]);
-            if (s32Ret != CVI_SUCCESS) {
-                APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_SYS_UnBind vechn[%d] failed with %#x\n", VencChn, s32Ret);
-                if (s32FirstErr == CVI_SUCCESS) s32FirstErr = s32Ret;
-            } else {
-                pstVencChnCfg->bBound = CVI_FALSE;
-            }
+        if (rt->thread_join_failed) {
+            if (first_err == CVI_SUCCESS) first_err = -EIO;
+            continue;
         }
-
-        if (pstVencChnCfg->bCreate) {
-            s32Ret = CVI_VENC_StopRecvFrame(VencChn);
-            if (s32Ret != CVI_SUCCESS) {
-                APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VENC_StopRecvFrame vechn[%d] failed with %#x\n", VencChn, s32Ret);
-                if (s32FirstErr == CVI_SUCCESS) s32FirstErr = s32Ret;
-            }
-
-            s32Ret = CVI_VENC_ResetChn(VencChn);
-            if (s32Ret != CVI_SUCCESS) {
-                APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VENC_ResetChn vechn[%d] failed with %#x\n", VencChn, s32Ret);
-                if (s32FirstErr == CVI_SUCCESS) s32FirstErr = s32Ret;
-            }
-
-            s32Ret = CVI_VENC_DestroyChn(VencChn);
-            if (s32Ret != CVI_SUCCESS) {
-                APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_VENC_DestroyChn vechn[%d] failed with %#x\n", VencChn, s32Ret);
-                if (s32FirstErr == CVI_SUCCESS) s32FirstErr = s32Ret;
-            } else {
-                pstVencChnCfg->bCreate = CVI_FALSE;
-            }
+        if (rt->chn_bound) {
+            CVI_S32 rc = CVI_SYS_UnBind(&rt->bind_src, &rt->bind_dst);
+            if (rc != CVI_SUCCESS) { if (first_err == CVI_SUCCESS) first_err = rc; continue; }
+            rt->chn_bound = false;
         }
-
-        if (g_pDataCtx[VencChn] != NULL) {
-            s32Ret = app_ipcam_LList_Data_DeInit(&g_pDataCtx[VencChn]);
-            if (s32Ret != CVI_SUCCESS) {
-                APP_PROF_LOG_PRINT(LEVEL_ERROR, "vechn[%d] LList Data Cache DeInit failed with %#x\n", VencChn, s32Ret);
-                if (s32FirstErr == CVI_SUCCESS) s32FirstErr = s32Ret;
+        if (rt->recv_started) {
+            CVI_S32 rc = CVI_VENC_StopRecvFrame(VencChn);
+            if (rc != CVI_SUCCESS) { if (first_err == CVI_SUCCESS) first_err = rc; continue; }
+            rt->recv_started = false;
+        }
+        if (rt->created) {
+            if (atomic_load(&rt->frame_release_uncertain)) {
+                if (first_err == CVI_SUCCESS) first_err = -EIO;
+                continue;
             }
+            CVI_S32 rc = CVI_VENC_ResetChn(VencChn);
+            if (rc != CVI_SUCCESS) { if (first_err == CVI_SUCCESS) first_err = rc; continue; }
+            rc = CVI_VENC_DestroyChn(VencChn);
+            if (rc != CVI_SUCCESS) { if (first_err == CVI_SUCCESS) first_err = rc; continue; }
+            rt->created = false;
+        }
+        if (!rt->created && rt->llist_inited) {
+            if (rt->llist_join_failed) {
+                if (first_err == CVI_SUCCESS) first_err = -EIO;
+                continue;
+            }
+            int lrc = app_ipcam_LList_Data_DeInit(&g_pDataCtx[VencChn]);
+            if (lrc != 0) {
+                rt->llist_join_failed = true;
+                if (first_err == CVI_SUCCESS) first_err = lrc;
+                continue;
+            }
+            rt->llist_inited = false;
+        }
+        if (!rt->thread_joinable && !rt->thread_join_failed && !rt->llist_join_failed &&
+            !rt->chn_bound && !rt->recv_started && !rt->created && !rt->llist_inited) {
+            rt->slot_idx = -1;
         }
     }
 
-    return s32FirstErr;
+    return first_err;
+}
+
+int app_ipcam_Venc_Init(APP_VENC_CHN_E VencIdx)
+{
+    int lrc = video_rt_lock_enter();
+    if (lrc != 0) return lrc;
+    int auth = video_legacy_authorize_locked(VIDEO_LEGACY_VENC_INIT);
+    if (auth != 0) {
+        video_rt_lock_leave();
+        return auth;
+    }
+    pthread_mutex_lock(&g_cfg_lock);
+    g_rt.snap.sys = *app_ipcam_Sys_Param_Get();
+    g_rt.snap.venc = *app_ipcam_Venc_Param_Get();
+    pthread_mutex_unlock(&g_cfg_lock);
+    int ret = video_venc_init_locked(VencIdx);
+    if (ret != CVI_SUCCESS) video_venc_teardown_locked(VencIdx);
+    video_legacy_finish_locked(ret);
+    video_rt_lock_leave();
+    return ret;
+}
+
+int app_ipcam_Venc_Start(APP_VENC_CHN_E VencIdx)
+{
+    int lrc = video_rt_lock_enter();
+    if (lrc != 0) return lrc;
+    int auth = video_legacy_authorize_locked(VIDEO_LEGACY_VENC_START);
+    if (auth != 0) {
+        video_rt_lock_leave();
+        return auth;
+    }
+    int ret = video_venc_start_locked(VencIdx);
+    video_legacy_finish_locked(ret);
+    video_rt_lock_leave();
+    return ret;
+}
+
+int app_ipcam_Venc_Stop(APP_VENC_CHN_E VencIdx)
+{
+    int lrc = video_rt_lock_enter();
+    if (lrc != 0) return lrc;
+    int auth = video_legacy_authorize_locked(VIDEO_LEGACY_VENC_STOP);
+    if (auth != 0) {
+        video_rt_lock_leave();
+        return auth;
+    }
+    int ret = video_venc_teardown_locked(VencIdx);
+    video_legacy_finish_locked(ret);
+    video_rt_lock_leave();
+    return ret;
 }
