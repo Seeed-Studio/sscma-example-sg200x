@@ -120,10 +120,10 @@ int video_sys_teardown_locked(void)
         !video_vi_isp_is_empty() || g_rt.vi.vi_open) {
         return -EBUSY;
     }
-    if (g_rt.sys.vb_exit_uncertain) {
+    if (g_rt.sys.vb_exit_uncertain || g_rt.sys.sys_exit_uncertain) {
         return -EIO;
     }
-    if (g_rt.sys.stage >= SYS_SYS_INITED || g_rt.sys.sys_exit_uncertain) {
+    if (g_rt.sys.stage >= SYS_SYS_INITED) {
         CVI_S32 rc = CVI_SYS_Exit();
         if (rc != CVI_SUCCESS) {
             g_rt.sys.sys_exit_uncertain = true;

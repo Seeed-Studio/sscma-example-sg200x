@@ -61,7 +61,7 @@ bool video_isp_is_empty(uint32_t idx)
     }
     const isp_runtime_t *rt = &g_rt.isp[idx];
     return !rt->ae_reg && !rt->awb_reg && !rt->mem_inited &&
-           !rt->isp_inited && !rt->thread_joinable &&
+           !rt->isp_inited && !rt->thread_joinable && !rt->thread_join_failed &&
            rt->exit_state != ISP_EXIT_UNCERTAIN;
 }
 
@@ -71,7 +71,7 @@ static bool isp_worker_is_empty(uint32_t idx)
         return true;
     }
     const isp_runtime_t *rt = &g_rt.isp[idx];
-    return !rt->thread_joinable && !rt->isp_inited &&
+    return !rt->thread_joinable && !rt->thread_join_failed && !rt->isp_inited &&
            !rt->mem_inited && rt->exit_state != ISP_EXIT_UNCERTAIN;
 }
 
@@ -573,7 +573,8 @@ int video_isp_start_locked(void)
             return -EINVAL;
         }
         isp_runtime_t *rt = &g_rt.isp[i];
-        if (!rt->isp_inited || rt->thread_joinable || rt->exit_state != ISP_EXIT_NONE) {
+        if (!rt->isp_inited || rt->thread_joinable || rt->thread_join_failed ||
+            rt->exit_state != ISP_EXIT_NONE) {
             return -EPERM;
         }
         rt->vi_pipe = pstChnCfg->s32ChnId;
@@ -705,6 +706,9 @@ int video_isp_stop_locked(void)
                     int jrc = pthread_join(rt->tid, NULL);
                     if (jrc == 0) {
                         rt->thread_joinable = false;
+                    } else {
+                        rt->thread_join_failed = true;
+                        rt->thread_joinable = false;
                     }
                 }
                 if (first_err == CVI_SUCCESS) {
@@ -714,11 +718,16 @@ int video_isp_stop_locked(void)
                 int jrc = pthread_join(rt->tid, NULL);
                 if (jrc == 0) {
                     rt->thread_joinable = false;
-                } else if (first_err == CVI_SUCCESS) {
-                    first_err = (jrc > 0) ? -jrc : jrc;
+                } else {
+                    rt->thread_join_failed = true;
+                    rt->thread_joinable = false;
+                    if (first_err == CVI_SUCCESS) {
+                        first_err = (jrc > 0) ? -jrc : jrc;
+                    }
                 }
             }
-        } else if (rt->exit_state == ISP_EXIT_UNCERTAIN && first_err == CVI_SUCCESS) {
+        } else if ((rt->exit_state == ISP_EXIT_UNCERTAIN || rt->thread_join_failed) &&
+                   first_err == CVI_SUCCESS) {
             first_err = -EIO;
         }
 

@@ -56,7 +56,7 @@ typedef enum { ISP_W_IDLE = 0, ISP_W_STARTING, ISP_W_RUNNING, ISP_W_EXITED } isp
 
 typedef struct {
     VI_PIPE vi_pipe;
-    bool ae_reg, awb_reg, mem_inited, isp_inited, thread_joinable, stop_req;
+    bool ae_reg, awb_reg, mem_inited, isp_inited, thread_joinable, thread_join_failed, stop_req;
     isp_exit_state_t exit_state;
     isp_w_state_t w_state;
     pthread_t tid;
@@ -81,7 +81,7 @@ typedef struct {
 } vpss_grp_runtime_t;
 
 typedef struct {
-    bool created, llist_inited, recv_started, chn_bound, thread_joinable;
+    bool created, llist_inited, recv_started, chn_bound, thread_joinable, thread_join_failed, llist_join_failed;
     int slot_idx;
     VPSS_GRP vpss_grp;
     MMF_CHN_S bind_src;

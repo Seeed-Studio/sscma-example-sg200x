@@ -458,7 +458,7 @@ static int vi_teardown_sensor_locked(uint32_t i) {
     vi_sns_runtime_t *sns = &g_rt.vi.sns[i];
     CVI_S32 s32Ret;
 
-    if (isp->thread_joinable || isp->isp_inited || isp->mem_inited ||
+    if (isp->thread_joinable || isp->thread_join_failed || isp->isp_inited || isp->mem_inited ||
         isp->exit_state == ISP_EXIT_UNCERTAIN) {
         return -EBUSY;
     }
@@ -578,16 +578,22 @@ int video_vi_isp_teardown_locked(void) {
     }
 
     if (g_rt.vi.vi_open && all_sensors_empty) {
-        CVI_S32 rc = CVI_SYS_VI_Close();
-        if (rc == CVI_SUCCESS) {
-            g_rt.vi.vi_open            = false;
-            g_rt.vi.vi_close_uncertain = false;
-            g_rt.vi.work_sns_cnt       = 0;
-        } else {
-            g_rt.vi.vi_close_uncertain = true;
-            APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_SYS_VI_Close failed with %#x!\n", rc);
+        if (g_rt.vi.vi_close_uncertain) {
             if (first_err == CVI_SUCCESS) {
-                first_err = rc;
+                first_err = -EIO;
+            }
+        } else {
+            CVI_S32 rc = CVI_SYS_VI_Close();
+            if (rc == CVI_SUCCESS) {
+                g_rt.vi.vi_open            = false;
+                g_rt.vi.vi_close_uncertain = false;
+                g_rt.vi.work_sns_cnt       = 0;
+            } else {
+                g_rt.vi.vi_close_uncertain = true;
+                APP_PROF_LOG_PRINT(LEVEL_ERROR, "CVI_SYS_VI_Close failed with %#x!\n", rc);
+                if (first_err == CVI_SUCCESS) {
+                    first_err = rc;
+                }
             }
         }
     }
@@ -638,7 +644,7 @@ int video_vi_isp_unregister_all_locked(void) {
         const isp_runtime_t *isp    = &g_rt.isp[i];
         const vi_chn_runtime_t *chn = &g_rt.vi.chn[i];
         const vi_sns_runtime_t *sns = &g_rt.vi.sns[i];
-        if (isp->thread_joinable || isp->isp_inited || isp->mem_inited ||
+        if (isp->thread_joinable || isp->thread_join_failed || isp->isp_inited || isp->mem_inited ||
             isp->exit_state == ISP_EXIT_UNCERTAIN ||
             chn->flip_cb_reg || chn->chn_enabled ||
             sns->dev_enabled || sns->sns_reset_released ||

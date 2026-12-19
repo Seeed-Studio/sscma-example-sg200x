@@ -1092,8 +1092,8 @@ bool video_venc_is_empty(void)
     for (int ch = 0; ch < VENC_CHN_MAX; ch++) {
         const venc_chn_runtime_t *rt = &g_rt.venc[ch];
         if (rt->created || rt->llist_inited || rt->recv_started ||
-            rt->chn_bound || rt->thread_joinable ||
-            atomic_load(&rt->frame_release_uncertain)) {
+            rt->chn_bound || rt->thread_joinable || rt->thread_join_failed ||
+            rt->llist_join_failed || atomic_load(&rt->frame_release_uncertain)) {
             return false;
         }
     }
@@ -1109,7 +1109,9 @@ bool video_venc_blocks_vpss_grp(VPSS_GRP grp)
             rt->bind_src.s32DevId == (CVI_S32)grp) {
             return true;
         }
-        if ((rt->thread_joinable || atomic_load(&rt->frame_release_uncertain)) &&
+        if ((rt->thread_joinable || rt->thread_join_failed || rt->llist_join_failed ||
+             rt->recv_started || rt->created ||
+             atomic_load(&rt->frame_release_uncertain)) &&
             rt->vpss_grp == grp) {
             return true;
         }
@@ -1193,8 +1195,9 @@ int video_venc_init_locked(APP_VENC_CHN_E VencIdx)
             return src_rc;
         }
         const venc_chn_runtime_t *rt = &g_rt.venc[ch];
-        if (rt->created || rt->llist_inited || rt->chn_bound || rt->thread_joinable ||
-            atomic_load(&rt->frame_release_uncertain)) {
+        if (rt->created || rt->llist_inited || rt->recv_started ||
+            rt->chn_bound || rt->thread_joinable || rt->thread_join_failed ||
+            rt->llist_join_failed || atomic_load(&rt->frame_release_uncertain)) {
             return -EBUSY;
         }
     }
@@ -1327,8 +1330,8 @@ int video_venc_start_locked(APP_VENC_CHN_E VencIdx)
         }
         const venc_chn_runtime_t *rt = &g_rt.venc[ch];
         if (!rt->created || !rt->llist_inited || rt->slot_idx != s32ChnIdx ||
-            rt->recv_started || rt->thread_joinable ||
-            atomic_load(&rt->frame_release_uncertain) ||
+            rt->recv_started || rt->thread_joinable || rt->thread_join_failed ||
+            rt->llist_join_failed || atomic_load(&rt->frame_release_uncertain) ||
             atomic_load(&rt->worker_exited_early)) {
             return -EPERM;
         }
@@ -1387,8 +1390,8 @@ int video_venc_teardown_locked(APP_VENC_CHN_E VencIdx)
     APP_PROF_LOG_PRINT(LEVEL_INFO, "Venc teardown VencChn=0x%x\n", VencIdx);
     for (VENC_CHN VencChn = 0; VencChn < VENC_CHN_MAX; VencChn++) {
         venc_chn_runtime_t *rt = &g_rt.venc[VencChn];
-        if (!rt->thread_joinable && !rt->chn_bound && !rt->recv_started &&
-            !rt->created && !rt->llist_inited) {
+        if (!rt->thread_joinable && !rt->thread_join_failed && !rt->llist_join_failed &&
+            !rt->chn_bound && !rt->recv_started && !rt->created && !rt->llist_inited) {
             continue;
         }
         if (VencIdx != APP_VENC_ALL) {
@@ -1401,12 +1404,18 @@ int video_venc_teardown_locked(APP_VENC_CHN_E VencIdx)
             atomic_store(&rt->stop_req, true);
             int jrc = pthread_join(rt->tid, CVI_NULL);
             if (jrc != 0) {
+                rt->thread_join_failed = true;
+                rt->thread_joinable = false;
                 if (first_err == CVI_SUCCESS) first_err = (jrc > 0) ? -jrc : jrc;
                 continue;
             }
             APP_PROF_LOG_PRINT(LEVEL_WARN, "Venc_%d Streaming Proc done \n", VencChn);
             rt->thread_joinable = false;
             atomic_store(&rt->worker_exited_early, false);
+        }
+        if (rt->thread_join_failed) {
+            if (first_err == CVI_SUCCESS) first_err = -EIO;
+            continue;
         }
         if (rt->chn_bound) {
             CVI_S32 rc = CVI_SYS_UnBind(&rt->bind_src, &rt->bind_dst);
@@ -1430,12 +1439,20 @@ int video_venc_teardown_locked(APP_VENC_CHN_E VencIdx)
             rt->created = false;
         }
         if (!rt->created && rt->llist_inited) {
+            if (rt->llist_join_failed) {
+                if (first_err == CVI_SUCCESS) first_err = -EIO;
+                continue;
+            }
             int lrc = app_ipcam_LList_Data_DeInit(&g_pDataCtx[VencChn]);
-            if (lrc != 0) { if (first_err == CVI_SUCCESS) first_err = lrc; continue; }
+            if (lrc != 0) {
+                rt->llist_join_failed = true;
+                if (first_err == CVI_SUCCESS) first_err = lrc;
+                continue;
+            }
             rt->llist_inited = false;
         }
-        if (!rt->thread_joinable && !rt->chn_bound && !rt->recv_started &&
-            !rt->created && !rt->llist_inited) {
+        if (!rt->thread_joinable && !rt->thread_join_failed && !rt->llist_join_failed &&
+            !rt->chn_bound && !rt->recv_started && !rt->created && !rt->llist_inited) {
             rt->slot_idx = -1;
         }
     }

@@ -206,13 +206,13 @@ static bool video_isp_is_ready_to_start(void) {
         return false;
     }
     for (uint32_t i = 0; i < VI_MAX_DEV_NUM; i++) {
-        if (g_rt.isp[i].exit_state == ISP_EXIT_UNCERTAIN) {
+        if (g_rt.isp[i].exit_state == ISP_EXIT_UNCERTAIN || g_rt.isp[i].thread_join_failed) {
             return false;
         }
     }
     for (uint32_t i = 0; i < g_rt.vi.work_sns_cnt; i++) {
         const isp_runtime_t *rt = &g_rt.isp[i];
-        if (!rt->isp_inited || rt->thread_joinable || rt->exit_state != ISP_EXIT_NONE) {
+        if (!rt->isp_inited || rt->thread_joinable || rt->thread_join_failed || rt->exit_state != ISP_EXIT_NONE) {
             return false;
         }
     }
@@ -224,13 +224,13 @@ static bool video_isp_is_ready(void) {
         return false;
     }
     for (uint32_t i = 0; i < VI_MAX_DEV_NUM; i++) {
-        if (g_rt.isp[i].exit_state == ISP_EXIT_UNCERTAIN) {
+        if (g_rt.isp[i].exit_state == ISP_EXIT_UNCERTAIN || g_rt.isp[i].thread_join_failed) {
             return false;
         }
     }
     for (uint32_t i = 0; i < g_rt.vi.work_sns_cnt; i++) {
         const isp_runtime_t *rt = &g_rt.isp[i];
-        if (!rt->isp_inited || rt->exit_state != ISP_EXIT_NONE) {
+        if (!rt->isp_inited || rt->thread_join_failed || rt->exit_state != ISP_EXIT_NONE) {
             return false;
         }
     }
