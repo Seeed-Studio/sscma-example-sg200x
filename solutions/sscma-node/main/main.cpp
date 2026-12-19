@@ -1,5 +1,6 @@
 
 #include <iostream>
+#include <signal.h>
 #include <syslog.h>
 #include <unistd.h>
 
@@ -9,14 +10,23 @@
 
 #include "version.h"
 
-#include "signal.h"
-
 #include "node/server.h"
 
 const std::string TAG = "sscma";
 
 using namespace ma;
 using namespace ma::node;
+
+static volatile sig_atomic_t g_stop_sig = 0;
+
+static void fatal_signal_handler(int sig) {
+    raise(sig);
+    _exit(128 + sig);
+}
+
+static void stop_signal_handler(int sig) {
+    g_stop_sig = sig;
+}
 
 
 void show_version() {
@@ -43,16 +53,24 @@ int main(int argc, char** argv) {
 
     MA_LOGD("main", "version: %s build: %s", PROJECT_VERSION, __DATE__ " " __TIME__);
 
-    Signal::install({SIGINT, SIGSEGV, SIGABRT, SIGTRAP, SIGTERM, SIGHUP, SIGQUIT, SIGPIPE}, [](int sig) {
-        MA_LOGE(TAG, "received signal %d", sig);
-        if (sig == SIGSEGV || sig == SIGABRT) {
-            deinitVideo();
-        } else {
-            NodeFactory::clear();
-        }
-        closelog();
-        exit(1);
-    });
+    struct sigaction sa_fatal = {};
+    sa_fatal.sa_handler = fatal_signal_handler;
+    sigemptyset(&sa_fatal.sa_mask);
+    sa_fatal.sa_flags = SA_RESETHAND | SA_NODEFER;
+    sigaction(SIGSEGV, &sa_fatal, nullptr);
+    sigaction(SIGABRT, &sa_fatal, nullptr);
+    sigaction(SIGTRAP, &sa_fatal, nullptr);
+
+    struct sigaction sa_stop = {};
+    sa_stop.sa_handler = stop_signal_handler;
+    sigemptyset(&sa_stop.sa_mask);
+    sa_stop.sa_flags = SA_RESTART;
+    sigaction(SIGINT, &sa_stop, nullptr);
+    sigaction(SIGTERM, &sa_stop, nullptr);
+    sigaction(SIGHUP, &sa_stop, nullptr);
+    sigaction(SIGQUIT, &sa_stop, nullptr);
+
+    signal(SIGPIPE, SIG_IGN);
 
 
     std::string config_file = MA_NODE_CONFIG_FILE;
@@ -139,13 +157,16 @@ int main(int argc, char** argv) {
 
         server.start(host, port, user, password);
 
-        uint32_t count = 0;
-
-        while (1) {
-            Thread::sleep(Tick::fromSeconds(1));
+        while (!g_stop_sig) {
+            usleep(100000);
         }
+
+        MA_LOGE(TAG, "received signal %d", static_cast<int>(g_stop_sig));
+        server.stop();
+        NodeFactory::clear();
+        deinitVideo();
     }
 
     closelog();
-    return 0;
+    return g_stop_sig ? 1 : 0;
 }
