@@ -6,18 +6,10 @@
 #include "rtsp_demo.h"
 #include "video.h"
 
-static CVI_VOID app_ipcam_ExitSig_handle(CVI_S32 signo) {
-    signal(SIGINT, SIG_IGN);
-    signal(SIGTERM, SIG_IGN);
-
-    if ((SIGINT == signo) || (SIGTERM == signo)) {
-        deinitVideo();
-        deinitRtsp();
-        APP_PROF_LOG_PRINT(LEVEL_INFO, "ipcam receive a signal(%d) from terminate\n", signo);
-    }
-
-    exit(-1);
-}
+// Only records the signal: deinitVideo() takes locks and calls the CVI MPI,
+// neither of which is async-signal-safe. main() does the teardown.
+static volatile sig_atomic_t g_stop_sig = 0;
+static void app_ipcam_ExitSig_handle(int signo) { g_stop_sig = signo; }
 
 static int fpSaveVencFrame(void* pData, void* pArgs, void* pUserData) {
     VENC_STREAM_S* pstStream = (VENC_STREAM_S*)pData;
@@ -171,9 +163,12 @@ int main(int argc, char* argv[]) {
 
     startVideo();
 
-    while (1) {
+    while (!g_stop_sig) {
         sleep(1);
     }
 
-    return 0;
+    deinitVideo();
+    deinitRtsp();
+    APP_PROF_LOG_PRINT(LEVEL_INFO, "ipcam receive a signal(%d) from terminate\n", (int)g_stop_sig);
+    return -1;
 }

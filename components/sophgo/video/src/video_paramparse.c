@@ -1,4 +1,4 @@
-#include "app_ipcam_paramparse.h"
+#include "video_internal.h"
 
 // SYS - vb_pool
 static const APP_PARAM_VB_CFG_S vbpool = {
@@ -283,8 +283,8 @@ static const APP_VENC_ROI_CFG_S roi_cfg = {0};
 
 static APP_RES_MODE_E s_resMode = APP_RES_MODE_DEFAULT;
 
-static void apply_venc_res_mode(APP_VENC_CHN_CFG_S* pvchn) {
-    if (s_resMode != APP_RES_MODE_MAX) {
+static void apply_venc_res_mode_on(APP_VENC_CHN_CFG_S* pvchn, APP_RES_MODE_E res_mode) {
+    if (res_mode != APP_RES_MODE_MAX) {
         return;
     }
     // 5MP-class streams need more headroom than the 1080p defaults
@@ -297,10 +297,8 @@ static void apply_venc_res_mode(APP_VENC_CHN_CFG_S* pvchn) {
     }
 }
 
-int app_ipcam_Param_setVencChnType(int ch, PAYLOAD_TYPE_E enType) {
-    APP_PARAM_VENC_CTX_S* venc = app_ipcam_Venc_Param_Get();
-
-    if (ch >= venc->s32VencChnCnt) {
+int video_param_set_venc_type_on(APP_PARAM_VENC_CTX_S* venc, int ch, PAYLOAD_TYPE_E enType, APP_RES_MODE_E res_mode) {
+    if (venc == NULL || ch < 0 || ch >= venc->s32VencChnCnt) {
         return -1;
     }
 
@@ -329,9 +327,23 @@ int app_ipcam_Param_setVencChnType(int ch, PAYLOAD_TYPE_E enType) {
     pvchn->astChn[1].enModId  = CVI_ID_VENC;
     pvchn->astChn[1].s32DevId = 0;  // dst
     pvchn->astChn[1].s32ChnId = ch;
-    apply_venc_res_mode(pvchn);
+    apply_venc_res_mode_on(pvchn, res_mode);
 
     return CVI_SUCCESS;
+}
+
+int app_ipcam_Param_setVencChnType(int ch, PAYLOAD_TYPE_E enType) {
+    int lrc = video_rt_lock_enter();
+    if (lrc != 0) return lrc;
+    if (g_rt.state != VIDEO_STATE_EMPTY) {
+        video_rt_lock_leave();
+        return -EPERM;
+    }
+    pthread_mutex_lock(&g_cfg_lock);
+    int ret = video_param_set_venc_type_on(app_ipcam_Venc_Param_Get(), ch, enType, s_resMode);
+    pthread_mutex_unlock(&g_cfg_lock);
+    video_rt_lock_leave();
+    return ret;
 }
 
 static const APP_PARAM_SNS_CFG_T* supported_sensors[] = {&sns_cfg_ov5647, &sns_cfg_sc530ai, &sns_cfg_gc2053};
@@ -350,25 +362,12 @@ static const APP_SNS_MAX_RES_S sns_max_res_tbl[] = {
     {SENSOR_GCORE_GC2053, 1920, 1080, 30},
 };
 
-int app_ipcam_Param_SetResMode(APP_RES_MODE_E mode) {
-    s_resMode = mode;
-    return CVI_SUCCESS;
-}
-
-APP_RES_MODE_E app_ipcam_Param_GetResMode(void) {
-    return s_resMode;
-}
-
-int app_ipcam_Get_SnsMaxRes(uint16_t* w, uint16_t* h, uint8_t* fps) {
-    APP_PARAM_VI_CTX_S* vi = app_ipcam_Vi_Param_Get();
-
-    if (vi->astSensorCfg[0].enSnsType == 0) {
-        // param not loaded yet
+static int sns_max_res_lookup(SENSOR_TYPE_E sns_type, uint16_t* w, uint16_t* h, uint8_t* fps) {
+    if (sns_type == 0) {
         return -1;
     }
-
     for (uint32_t i = 0; i < sizeof(sns_max_res_tbl) / sizeof(sns_max_res_tbl[0]); i++) {
-        if (sns_max_res_tbl[i].enSnsType == vi->astSensorCfg[0].enSnsType) {
+        if (sns_max_res_tbl[i].enSnsType == sns_type) {
             if (w) *w = sns_max_res_tbl[i].u16Width;
             if (h) *h = sns_max_res_tbl[i].u16Height;
             if (fps) *fps = sns_max_res_tbl[i].u8Fps;
@@ -376,6 +375,34 @@ int app_ipcam_Get_SnsMaxRes(uint16_t* w, uint16_t* h, uint8_t* fps) {
         }
     }
     return -1;
+}
+
+int app_ipcam_Param_SetResMode(APP_RES_MODE_E mode) {
+    int lrc = video_rt_lock_enter();
+    if (lrc != 0) return lrc;
+    if (g_rt.state != VIDEO_STATE_EMPTY) {
+        video_rt_lock_leave();
+        return -EBUSY;
+    }
+    pthread_mutex_lock(&g_cfg_lock);
+    s_resMode = mode;
+    pthread_mutex_unlock(&g_cfg_lock);
+    video_rt_lock_leave();
+    return CVI_SUCCESS;
+}
+
+APP_RES_MODE_E app_ipcam_Param_GetResMode(void) {
+    pthread_mutex_lock(&g_cfg_lock);
+    APP_RES_MODE_E mode = s_resMode;
+    pthread_mutex_unlock(&g_cfg_lock);
+    return mode;
+}
+
+int app_ipcam_Get_SnsMaxRes(uint16_t* w, uint16_t* h, uint8_t* fps) {
+    pthread_mutex_lock(&g_cfg_lock);
+    SENSOR_TYPE_E sns_type = app_ipcam_Vi_Param_Get()->astSensorCfg[0].enSnsType;
+    pthread_mutex_unlock(&g_cfg_lock);
+    return sns_max_res_lookup(sns_type, w, h, fps);
 }
 
 static const APP_PARAM_SNS_CFG_T* vi_sensor_identify(void) {
@@ -417,21 +444,16 @@ static const APP_PARAM_SNS_CFG_T* vi_sensor_identify(void) {
 }
 
 char* app_ipcam_Isp_pq_bin(void) {
-    static char pq_bin[64] = "/mnt/cfg/param/";
+    pthread_mutex_lock(&g_cfg_lock);
+    SENSOR_TYPE_E sns_type = app_ipcam_Vi_Param_Get()->astSensorCfg[0].enSnsType;
+    pthread_mutex_unlock(&g_cfg_lock);
 
-    snprintf(pq_bin, sizeof(pq_bin), "/mnt/cfg/param/");
-
-    APP_PARAM_VI_CTX_S* vi = app_ipcam_Vi_Param_Get();
-
-    if (vi->astSensorCfg[0].enSnsType == SENSOR_SMS_SC530AI_2L) {
-        strcat(pq_bin, "sms_sc530ai_2l_sdr.bin");
-    } else if (vi->astSensorCfg[0].enSnsType == SENSOR_GCORE_GC2053) {
-        strcat(pq_bin, "gcore_gc2053_sdr.bin");
-    } else {
-        strcat(pq_bin, "ov_ov5647_sdr.bin");
+    if (sns_type == SENSOR_SMS_SC530AI_2L) {
+        return (char*)"/mnt/cfg/param/sms_sc530ai_2l_sdr.bin";
+    } else if (sns_type == SENSOR_GCORE_GC2053) {
+        return (char*)"/mnt/cfg/param/gcore_gc2053_sdr.bin";
     }
-
-    return pq_bin;
+    return (char*)"/mnt/cfg/param/ov_ov5647_sdr.bin";
 }
 
 static void fix_vi_chn_cfg(const APP_PARAM_SNS_CFG_T* pstSnsCfg, APP_PARAM_CHN_CFG_T* chn_cfg) {
@@ -450,14 +472,14 @@ static void fix_vi_grp_attr(const APP_PARAM_SNS_CFG_T* pstSnsCfg, VPSS_GRP_ATTR_
 
 // apply APP_RES_MODE_MAX on top of the sensor defaults: run VI/VPSS at the
 // sensor's native maximum instead of 1080p (no-op when max == 1080p).
-static void apply_res_mode_max(APP_PARAM_SNS_CFG_T* sns_cfg, APP_PARAM_CHN_CFG_T* chn_cfg, VPSS_GRP_ATTR_S* grp_attr) {
+static void apply_res_mode_max_on(APP_PARAM_SNS_CFG_T* sns_cfg, APP_PARAM_CHN_CFG_T* chn_cfg, VPSS_GRP_ATTR_S* grp_attr, APP_RES_MODE_E res_mode) {
     uint16_t w = 0, h = 0;
     uint8_t fps = 0;
 
-    if (s_resMode != APP_RES_MODE_MAX) {
+    if (res_mode != APP_RES_MODE_MAX) {
         return;
     }
-    if (app_ipcam_Get_SnsMaxRes(&w, &h, &fps) != 0) {
+    if (sns_max_res_lookup(sns_cfg->enSnsType, &w, &h, &fps) != 0) {
         return;
     }
     if (w == chn_cfg->u32Width && h == chn_cfg->u32Height) {
@@ -482,15 +504,25 @@ extern ISP_SNS_MIRRORFLIP_TYPE_E g_aeOv5647_MirrorFip[VI_MAX_PIPE_NUM];
 extern ISP_SNS_MIRRORFLIP_TYPE_E g_aeGc2053_MirrorFip[VI_MAX_PIPE_NUM];
 // extern ISP_SNS_MIRRORFLIP_TYPE_E g_aesc530ai_MirrorFip[VI_MAX_PIPE_NUM];
 
-int app_ipcam_Param_Load(void) {
-    for (int i = 0; i < VI_MAX_PIPE_NUM; i++) {
-        g_aeOv5647_MirrorFip[i] = ISP_SNS_NORMAL;
-        g_aeGc2053_MirrorFip[i] = ISP_SNS_NORMAL;
-        // g_aesc530ai_MirrorFip[i] = ISP_SNS_NORMAL;
+int video_param_load_locked(void) {
+    if (g_rt.state != VIDEO_STATE_EMPTY) {
+        return -EBUSY;
+    }
+    const APP_PARAM_SNS_CFG_T* pstSnsCfg = vi_sensor_identify();
+    if (CVI_NULL == pstSnsCfg) {
+        APP_PROF_LOG_PRINT(LEVEL_ERROR, "vi sensor not found\n");
+        return CVI_ERR_VI_INVALID_DEVID;
     }
 
+    APP_PARAM_SYS_CFG_S st_sys = {0}, *sys = &st_sys;
+    APP_PARAM_VI_CTX_S st_vi = {0}, *vi = &st_vi;
+    APP_PARAM_VPSS_CFG_T st_vpss = {0}, *vpss = &st_vpss;
+    APP_PARAM_VENC_CTX_S st_venc = {0}, *venc = &st_venc;
+
+    pthread_mutex_lock(&g_cfg_lock);
+    APP_RES_MODE_E res_mode = s_resMode;
+
     // sys
-    APP_PARAM_SYS_CFG_S* sys = app_ipcam_Sys_Param_Get();
     sys->vb_pool_num         = APP_IPCAM_CHN_NUM;
     for (uint32_t i = 0; i < sys->vb_pool_num; i++) {
         sys->vb_pool[i] = vbpool;
@@ -504,12 +536,6 @@ int app_ipcam_Param_Load(void) {
     sys->bSBMEnable              = 0;
 
     // vi
-    const APP_PARAM_SNS_CFG_T* pstSnsCfg = vi_sensor_identify();
-    if (CVI_NULL == pstSnsCfg) {
-        APP_PROF_LOG_PRINT(LEVEL_ERROR, "vi sensor not found\n");
-        return CVI_ERR_VI_INVALID_DEVID;
-    }
-    APP_PARAM_VI_CTX_S* vi       = app_ipcam_Vi_Param_Get();
     vi->u32WorkSnsCnt            = 1;
     vi->astSensorCfg[0]          = *pstSnsCfg;
     vi->astSensorCfg[0].s32SnsId = 0;
@@ -522,7 +548,6 @@ int app_ipcam_Param_Load(void) {
     fix_vi_chn_cfg(pstSnsCfg, &vi->astChnInfo[0]);
 
     // vpss
-    APP_PARAM_VPSS_CFG_T* vpss = app_ipcam_Vpss_Param_Get();
     vpss->u32GrpCnt            = 1;
     vpss->astVpssGrpCfg[0]     = vpss_grp;
     APP_VPSS_GRP_CFG_T* pgrp   = &vpss->astVpssGrpCfg[0];
@@ -531,8 +556,8 @@ int app_ipcam_Param_Load(void) {
     fix_vi_grp_attr(pstSnsCfg, &pgrp->stVpssGrpAttr);
 
     // sensor max resolution mode (applied after the sensor defaults)
-    apply_res_mode_max(&vi->astSensorCfg[0], &vi->astChnInfo[0], &pgrp->stVpssGrpAttr);
-    if (s_resMode == APP_RES_MODE_MAX) {
+    apply_res_mode_max_on(&vi->astSensorCfg[0], &vi->astChnInfo[0], &pgrp->stVpssGrpAttr, res_mode);
+    if (res_mode == APP_RES_MODE_MAX) {
         // 5MP-class pools (~7.7MB/frame) blow the ION budget at the default
         // 4 blocks per pool — cap every pool at 2 blocks in max mode
         for (uint32_t i = 0; i < sys->vb_pool_num; i++) {
@@ -555,11 +580,28 @@ int app_ipcam_Param_Load(void) {
     }
 
     // venc
-    APP_PARAM_VENC_CTX_S* venc = app_ipcam_Venc_Param_Get();
     venc->s32VencChnCnt        = APP_IPCAM_CHN_NUM;
-    for (uint32_t i = 0; i < venc->s32VencChnCnt; i++) {
-        app_ipcam_Param_setVencChnType(i, PT_H264);
+    for (int i = 0; i < venc->s32VencChnCnt; i++) {
+        video_param_set_venc_type_on(venc, i, PT_H264, res_mode);
     }
 
+    for (int i = 0; i < VI_MAX_PIPE_NUM; i++) {
+        g_aeOv5647_MirrorFip[i] = ISP_SNS_NORMAL;
+        g_aeGc2053_MirrorFip[i] = ISP_SNS_NORMAL;
+    }
+    *app_ipcam_Sys_Param_Get()  = st_sys;
+    *app_ipcam_Vi_Param_Get()   = st_vi;
+    *app_ipcam_Vpss_Param_Get() = st_vpss;
+    *app_ipcam_Venc_Param_Get() = st_venc;
+    pthread_mutex_unlock(&g_cfg_lock);
+
     return CVI_SUCCESS;
+}
+
+int app_ipcam_Param_Load(void) {
+    int lrc = video_rt_lock_enter();
+    if (lrc != 0) return lrc;
+    int ret = video_param_load_locked();
+    video_rt_lock_leave();
+    return ret;
 }
