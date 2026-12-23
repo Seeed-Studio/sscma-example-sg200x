@@ -50,7 +50,9 @@ models/
 | Model | File | Size | Input | Source | License |
 |-------|------|------|-------|--------|---------|
 | YOLO11n-pose | `yolo11n_pose_cv181x_int8.cvimodel` | 3.6 MB | 640x640 | [ultralytics/ultralytics](https://github.com/ultralytics/ultralytics) | AGPL-3.0 |
-| YOLO11-pose | `yolo11pose_cv181x_bf16.cvimodel` | 7.5 MB | 640x640 | [ultralytics/ultralytics](https://github.com/ultralytics/ultralytics) | AGPL-3.0 |
+| YOLO11-pose, custom 6 classes / 11 keypoints | `yolo11pose_cv181x_bf16.cvimodel` | 7.5 MB | 640x640 | [ultralytics/ultralytics](https://github.com/ultralytics/ultralytics) architecture, custom weights | AGPL-3.0 |
+
+`yolo11pose_cv181x_bf16.cvimodel` is not a COCO person-pose model: its single F32 output is `[1,43,8400]` (4 box + 6 class + 11 × 3 keypoint channels), and its training data is not documented. SSCMA-Micro does not decode it: `Yolo11Pose` expects a single class (4 + 1 + 3K channels). For person pose, use `yolo11n_pose_cv181x_int8.cvimodel`.
 
 ### Face
 
